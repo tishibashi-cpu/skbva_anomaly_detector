@@ -1,0 +1,82 @@
+# skbva_anomaly_detector 用 .gitignore
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ── ダッシュボード／検知プロセスの多重起動防止ロック ──
+# singleton.py が作る。ポート番号入りの名前（.dashboard.18050.lock 等）も
+# 引数無しの名前（.detector.lock 等）もまとめて拾う。
+*.lock
+
+# ── CCG（末次プログラム）本体・IPアドオンの実行時状態 ──
+detector_status.json
+# 検知プログラム自身のCPU/メモリ推移ログ（診断用。定期的に間引かれるが実行時生成物なので無視）
+detector_resource_log.csv
+dashboard_state.json
+ip_data.json
+ip_judge_state.json
+ip_judge_counts.json
+ip_judge_history.json
+label_queue.jsonl
+# ip_observe.py が出す PNG 等
+observe/
+
+# ── 温度計異常検知（temp_detector/）・機器劣化検知の実行時状態 ──
+# temp_headless.py が毎サイクル書く
+temp_detector/temp_dashboard_state.json
+# 機器劣化検知の run_periodic_judge が書く
+temp_detector/temp_equipment_state.json
+
+# ── 冷却水流量計異常検知（flow_detector/）の実行時状態 ──
+# flow_headless.py が毎サイクル書く
+flow_detector/flow_dashboard_state.json
+
+# ── 学習済みモデル（CCG の .h5 と同じ位置づけ。実機で learn/--rolling して
+#   再生成する運用）。リポジトリに含めたい場合はこのブロックを消す。──
+ip_models.json
+# ip_models_rolling.json 等も含む
+ip_models*.json
+# 機器劣化検知の固定モデル（learn で明示的に作成）
+temp_detector/temp_equipment_models.json
+
+# ── legacy/（末次プログラム）の実行時生成物 ──
+# 原本・モデル・設定は残す（Anomaly_Detection_112p.py / model_*.h5 / sms_*.txt /
+# ALL_SDM_* / *.sh / No_*.png）。フィルごとに書かれる蓄積・一時ファイルだけ無視する。
+legacy/__pycache__/
+legacy/*Date_Range*File.txt
+legacy/*_Date_Range_*
+legacy/*_Abort_Time_List*
+legacy/*Time_Data_Abort_*
+legacy/*_FNN_*
+# 教師ラベル（apply_labels で反映した手動ラベル）。残したい場合はこの行を消す。
+#legacy/*_Manual_*
+
+# ── 調査・テスト用スクリプト（判定本体には不要。版管理しない）──
+# ip_corr_survey.py は採用しなかった相関ベースの調査、band_check/beam_peek は ad-hoc 確認用。
+# ※ ip_beam_survey.py（ビーム軸の調査・README §13 で参照）も残したい場合は、
+#   tools/ を消して個別指定にすること:
+#     tools/band_check.py
+#     tools/beam_peek.py
+#     tools/ip_corr_survey.py
+tools/
+
+# ── 配布物・スクラッチ ──
+*.zip
+*.tmp
+*.bak
+*.scratch
+
+# ── OS / エディタ ──
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.idea/
+.vscode/
+
+# ── Claude Code 用の手元の指示ファイル（版管理しない）──
+CLAUDE.md
