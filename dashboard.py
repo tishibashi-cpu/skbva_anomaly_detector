@@ -10,7 +10,7 @@ SuperKEKB 圧力異常検知 — 監視ダッシュボード（プロトタイ�
 
 データの渡し方:
   - 同じディレクトリに dashboard_state.json があればそれを表示します（本番モード）。
-  - 無ければ内蔵のダミーデータを表示します（プロトタイプ確認用）。
+  - デモ表示には RECORD_RAW_DEMO=1 を指定します。
   実運用では、既存の検知プログラムに dashboard_state.json を書き出すフックを
   足すだけで、このダッシュボードはそのまま使えます（判定ロジックには触りません）。
 """
@@ -20,6 +20,8 @@ import os
 import sys
 
 _DASH_DIR = os.path.dirname(os.path.abspath(__file__))
+from apply_labels import enqueue
+from pathlib import Path
 import random
 import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -196,7 +198,7 @@ def make_dummy_state():
             "LER": {"beam_on": True, "current_mA": 802},
             "HER": {"beam_on": True, "current_mA": 712},
         },
-        "summary": {"monitored": {"total": 605, "LER": 308, "HER": 297}, "critical": 2, "warning": 1},
+        "summary": {"monitored": {"total": 606, "LER": 308, "HER": 298}, "critical": 2, "warning": 1},
         "anomalies": anomalies,
         "sections": sections,
         "ion_pump_anomalies": ip_anoms,
@@ -347,7 +349,7 @@ def load_state():
                 return json.load(f)
         except Exception as e:
             return {"error": "state file read failed: %s" % e}
-    return make_dummy_state()
+    return {"error": "圧力の判定ファイルがありません"}
 
 def load_temp_state():
     if os.environ.get("RECORD_RAW_DEMO"):
@@ -615,6 +617,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 
   <div class="tabpanel" id="tab-ip">
+    <div id="ip-health" class="footnote"></div>
     <div id="ip-anomalies"></div>
     <div id="ip-detail-host"></div>
 
@@ -719,7 +722,8 @@ function trendPlot(a, color, w, h) {
 }
 
 function spark(series, color, w, h) {
-  const p = series.pressure;
+  const p = series.pressure || [];
+  if (p.length < 2) return "";
   const min = Math.min.apply(null, p), max = Math.max.apply(null, p);
   const rng = (max - min) || 1;
   const pts = p.map((v, i) => {
@@ -738,6 +742,7 @@ function sevColor(sev) {
 function renderSummary(s) {
   const el = document.getElementById("summary");
   const m = s.summary.monitored;
+  const unknown = Object.values(s.rings || {}).some(r => r.error || !r.last_check);
   let mainNum, sub = "";
   if (m && typeof m === "object") {
     mainNum = m.total;
@@ -749,8 +754,8 @@ function renderSummary(s) {
     statCard("監視中の真空計", mainNum, "", sub) +
     statCard("要注意 (≥6)", s.summary.critical, "danger") +
     statCard("注意 (3–5)", s.summary.warning, "warning") +
-    statCard("状態", s.summary.critical > 0 ? "ALERT" : "OK",
-             s.summary.critical > 0 ? "danger" : "ok");
+    statCard("状態", s.summary.critical > 0 ? "ALERT" : (unknown ? "未確認" : "OK"),
+             s.summary.critical > 0 ? "danger" : (unknown ? "warning" : "ok"));
 }
 function statCard(lbl, num, cls, sub) {
   return '<div class="stat"><div class="lbl">' + lbl + '</div>' +
@@ -759,7 +764,7 @@ function statCard(lbl, num, cls, sub) {
 }
 
 function renderTop(s) {
-  document.getElementById("updated").textContent = "最終チェック " + (s.updated || "—");
+  document.getElementById("updated").textContent = "集計 " + (s.updated || "—");
   document.getElementById("classifier").textContent = "判定: " + (s.classifier || "—");
   renderRings();
 }
@@ -780,7 +785,14 @@ function setRing(id, name, r, rt) {
   const dotOn = hasRT ? rtOn : (r && r.beam_on);
   let parts = [];
   if (hasRT) parts.push("現在 " + (rtOn ? (Math.round(rt) + " mA") : "OFF"));
-  if (r) parts.push("最終チェック " + (r.beam_on ? ("ON " + Math.round(r.current_mA) + " mA") : "OFF"));
+  if (r) {
+    const age = Math.floor((Date.now() - Date.parse((r.last_check || "").replace(" ", "T") + "+09:00")) / 60000);
+    parts.push(r.last_check ? "成功 " + r.last_check + " (" + age + "分前) " +
+      (r.beam_on ? "WB " + (r.current_mA == null ? "電流不明" : Math.round(r.current_mA) + " mA") : "NB")
+      : "未判定");
+    if (r.error) parts.push("⚠ 取得・判定を確認");
+    if (r.tail_status) parts.push("Tail " + r.tail_status + (r.tail_time ? " " + r.tail_time : ""));
+  }
   if (!parts.length) parts.push("—");
   el.innerHTML = '<span class="dot ' + (dotOn ? "on" : "") + '"></span> ' +
                  name + " " + parts.join(" ⋅ ");
@@ -798,6 +810,10 @@ async function refreshBeam() {
 function renderList(s) {
   const host = document.getElementById("alist");
   const items = s.anomalies.slice().sort((a, b) => b.count - a.count);
+  if (!items.length && Object.values(s.rings || {}).some(r => r.error || !r.last_check)) {
+    host.textContent = "未判定または取得エラーあり。各リングの成功日時を確認してください。";
+    return;
+  }
   if (items.length === 0) {
     const days = s.recent_window_days || 3;
     let msg = '<div class="empty"><div class="emoji">✓</div>' +
@@ -814,7 +830,7 @@ function renderList(s) {
       '<div class="count ' + sev + '"><div class="n">' + a.count + '</div>' +
       '<div class="of">/ ' + a.max_count + ' checks</div></div>' +
       '<div class="ainfo"><div class="rec">' + a.record + '</div>' +
-      '<div class="loc">' + a.ring + ' ' + a.section + ' · ' + a.period + '</div>' +
+      '<div class="loc">' + a.ring + ' ' + a.section + ' · ' + a.period + " " + (a.beam_mode || "") + '</div>' +
       '<span class="cause ' + sev + '">推定: ' + a.cause + '</span></div>' +
       trendPlot(a, sevColor(sev), 240, 112) + '</div>';
   }).join("");
@@ -828,14 +844,16 @@ function renderDetail() {
   }
   // 既に同じレコードを表示中なら何もしない（5秒ごとの自動更新で再描画・再取得・
   // 強制スクロールが起きてプロットが点滅／スクロールが戻る問題を防ぐ）。
-  if (SELECTED === DETAIL_RENDERED) return;
+
   const a = STATE.anomalies.find(x => x.id === SELECTED);
   if (!a) { host.innerHTML = ""; DETAIL_RENDERED = null; return; }
-  DETAIL_RENDERED = SELECTED;
+  const version = SELECTED + "/" + a.row_id;
+  if (DETAIL_RENDERED === version) return;
+  DETAIL_RENDERED = version;
   host.innerHTML =
     '<div class="detail"><h3>' + a.record + '</h3>' +
     '<div class="sub">' + a.ring + ' ' + a.section + ' · ' +
-      a.period + ' 部 · 推定原因: ' + a.cause + '</div>' +
+      a.period + ' ' + (a.beam_mode || '') + ' ' + a.abort_time + ' · 推定原因: ' + a.cause + '</div>' +
     '<div id="raw-plots"><div class="plotbox" style="text-align:center;color:var(--muted);padding:22px">' +
       '生データを取得中…</div></div>' +
     '<div class="btns">' +
@@ -855,7 +873,7 @@ async function loadRaw(a) {
     v = await r.json();
   } catch (e) { v = {error: "取得に失敗しました: " + e}; }
   const box = document.getElementById("raw-plots");
-  if (!box || SELECTED !== a.id) return;   // 別レコードに切替済みなら破棄
+  if (!box || SELECTED !== a.id || DETAIL_RENDERED !== a.id + "/" + a.row_id) return;   // 別レコードに切替済みなら破棄
   const note = msg => '<div class="plotbox" style="text-align:center;color:var(--muted);padding:22px">' +
                       msg + '</div>';
   if (!v || v.error) { box.innerHTML = note(v && v.error ? v.error : "生データを取得できませんでした"); return; }
@@ -1003,11 +1021,21 @@ function selectSection(ring, sec) {
 async function saveLabel(kind) {
   const a = STATE.anomalies.find(x => x.id === SELECTED);
   if (!a) return;
+  if (!a.row_id) return toast("デモ・旧形式では登録できません", true);
+  let cause = null;
+  if (kind === "Abnormal") {
+    const choices = a.beam_mode === "NB" ? "0 リーク/ポンプ故障、1 リーク/CCG異常、2 排気中/リーク" :
+      "0 リーク/ポンプ故障、1 異常加熱/放電、2 " + (a.period === "Tail" ? "圧力バースト" : "軌道異常/リーク");
+    const value = prompt("原因番号を入力してください。不明ならキャンセルしてください。" + choices);
+    if (!["0","1","2"].includes(value)) return;
+    cause = Number(value);
+  }
   const jp = (kind === "Normal") ? "正常(Normal)" : "異常(Abnormal)";
-  if (!confirm(a.record + " を " + jp + " として教師ラベルに登録します。よろしいですか？\n" +
+  if (!confirm(a.record + " " + a.abort_time + " " + a.beam_mode + " を " + jp + " として教師ラベルに登録します。よろしいですか？\n" +
                "（この操作はラベルをキューに溜めるだけで、再学習は別途実行します）")) return;
   const payload = {
     ring: a.ring, record: a.record, period: a.period,
+    row_id: a.row_id, cause_no: cause, beam_mode: a.beam_mode,
     abort_time: a.abort_time, beam_at_check: a.beam_at_check, klass: kind,
   };
   try {
@@ -1087,6 +1115,11 @@ const IP_REASON_JP = {feedthrough_discharge_suspect: "フィードスルー放�
 const IP_KIND_JP = {acute: "急性", chronic: "慢性", unknown: "不明"};
 
 function renderIPAnomalies(s) {
+  document.getElementById("ip-health").textContent = ["LER","HER"].map(ring => {
+    const r = (s.ip_health || {})[ring];
+    return ring + (r ? " 観測 " + (r.n ?? "—") + "/" + (r.expected ?? "—") +
+      " 終端 " + (r.end || "—") + (r.error ? " ⚠ 前回値 " + r.error : "") : " 未判定");
+  }).join(" ／ ");
   const host = document.getElementById("ip-anomalies");
   const list = (s.ion_pump_anomalies || []).slice().sort((a, b) => (b.severity_n || 0) - (a.severity_n || 0));
   if (!list.length) { host.innerHTML = ""; return; }
@@ -1099,7 +1132,7 @@ function renderIPAnomalies(s) {
     const kindTag = a.kind
       ? '<span class="kindtag ' + a.kind + '">' + (IP_KIND_JP[a.kind] || a.kind) + '</span>' : "";
     const cntTag = (a.count != null)
-      ? '<span class="cnttag">' + a.count + ' 回連続</span>' : "";
+      ? '<span class="cnttag">' + a.count + ' 累積</span>' : "";
     html += '<div class="ipcard ' + sev + (IP_SELECTED === a.id ? ' sel' : '') +
       '" onclick="ipSelect(\'' + a.id + '\')">' +
       '<span class="sevtag ' + sev + '">sev' + a.severity_n + '</span>' + kindTag + cntTag +
@@ -1414,8 +1447,8 @@ function renderTempAnomalies(s) {
     }
     if (r.archiver_stopped) {
       anyArchiverStopped = true;
-      html += '<div class="archiver-banner">⚠ ' + ring + ': 現在、アーカイバ(kblog)が温度計のデータ取得を'
-            + '停止中です。PVリスト全' + ((r.stats && r.stats.n_total) || "?") + '本で有効なデータが取得'
+      html += '<div class="archiver-banner">⚠ ' + ring + ': 温度計のデータ取得状況を'
+            + '確認してください。PVリスト全' + ((r.stats && r.stats.n_total) || "?") + '本で有効なデータが取得'
             + 'できませんでした（判定は行われていません。センサの異常ではありません）。</div>';
     }
     const anomalies = r.anomalies || [];
@@ -1426,7 +1459,7 @@ function renderTempAnomalies(s) {
     html += '<div class="temp-ring-title">' + ring + ' — 判定 ' + (stats.n_judged || 0) + ' 本 / 異常 ' +
             nAnom + ' 本' + (nAnom > anomalies.length ? '（表は上位' + anomalies.length + '本）' : '') +
             (r.baseline ? '　基準: ' + r.baseline.start + '〜' + r.baseline.end : '') + '</div>';
-    if (!anomalies.length) { html += '<div class="footnote">異常なし</div>'; return; }
+    if (!anomalies.length) { html += '<div class="footnote">' + (r.archiver_stopped || !stats.n_judged ? '判定不能' : '判定対象に異常なし') + '</div>'; return; }
     html += '<table class="temp-table"><thead><tr>' +
             '<th>sev</th><th>PV</th><th>種別</th><th>t_med</th><th>t_min</th><th>t_max</th><th>理由</th>' +
             '</tr></thead><tbody>';
@@ -1517,7 +1550,7 @@ function renderEquipmentAnomalies(s) {
     }
     if (r.archiver_stopped) {
       anyArchiverStopped = true;
-      html += '<div class="archiver-banner">⚠ ' + ring + ': 現在、アーカイバ(kblog)が温度計のデータ取得を'
+      html += '<div class="archiver-banner">⚠ ' + ring + ': 温度計のデータ取得状況を'
             + '停止中です。' + (r.archiver_stopped_borrowed
               ? '（温度計異常検知タブの直近の判定結果より。機器劣化検知側では無駄な再取得をせず'
                 + 'スキップしました）'
@@ -1532,7 +1565,7 @@ function renderEquipmentAnomalies(s) {
     html += '<div class="temp-ring-title">' + ring + ' — 判定 ' + (stats.n_judged || 0) + ' 本 / 異常 ' +
             nAnom + ' 本' + (nAnom > anomalies.length ? '（表は上位' + anomalies.length + '本）' : '') +
             (r.window ? '　窓: ' + r.window.start + '〜' + r.window.end : '') + '</div>';
-    if (!anomalies.length) { html += '<div class="footnote">異常なし</div>'; return; }
+    if (!anomalies.length) { html += '<div class="footnote">' + (r.archiver_stopped || !stats.n_judged ? '判定不能' : '判定対象に異常なし') + '</div>'; return; }
     html += '<table class="temp-table"><thead><tr>' +
             '<th>sev</th><th>PV</th><th>モデル</th><th>比</th><th>基準</th><th>現在</th><th>理由</th>' +
             '</tr></thead><tbody>';
@@ -1626,8 +1659,8 @@ function renderFlowAnomalies(s) {
   const stats = s.stats || {};
   let html = "";
   if (s.archiver_stopped) {
-    html += '<div class="archiver-banner">⚠ 現在、アーカイバ(kblog)が流量計のデータ取得を停止中です。'
-          + 'PV ' + (stats.n_judged || 0) + ' 本すべてで有効なデータが取得できませんでした'
+    html += '<div class="archiver-banner">⚠ 流量計のデータ取得状況を確認してください。'
+          + 'PV ' + (stats.n_total || 0) + ' 本すべてで有効なデータが取得できませんでした'
           + '（判定は行われていません。センサの異常ではありません）。'
           + (s.generated_at ? '　最終確認: ' + s.generated_at : '') + '</div>';
   }
@@ -1637,7 +1670,7 @@ function renderFlowAnomalies(s) {
         + (stats.n_insufficient ? '　データ不足 ' + stats.n_insufficient + ' 本' : '')
         + (s.window ? '　窓: ' + s.window.start + '〜' + s.window.end : '') + '</div>';
   if (!anomalies.length) {
-    html += '<div class="footnote">異常なし</div>';
+    html += '<div class="footnote">' + (stats.n_judged ? '判定対象に異常なし' : 'データ不足・判定不能') + '</div>';
   } else {
     html += '<table class="temp-table"><thead><tr>' +
             '<th>sev</th><th>PV</th><th>セクション</th><th>校正基準比[%]</th><th>CV[%]</th><th>理由</th>' +
@@ -1839,13 +1872,17 @@ function toggleIP(ring, section) {
 async function refresh() {
   try {
     const r = await fetch("/api/state", {cache: "no-store"});
-    STATE = await r.json();
-    if (STATE.error) { document.getElementById("footnote").textContent = STATE.error; return; }
+    const next = await r.json();
+    if (next.error) throw new Error(next.error);
+    STATE = next;
     renderTop(STATE); renderSummary(STATE); renderList(STATE);
     renderDetail(); renderIPAnomalies(STATE); renderIPDetail(); renderIonPumps(STATE);
+    const warnings = Object.entries(STATE.rings || {}).filter(([k,v]) => v.error)
+      .map(([k,v]) => k + " " + v.attempt + " " + v.error);
     document.getElementById("footnote").textContent =
-      "5 秒ごとに自動更新。データ源: " + (STATE._source || "dashboard_state.json / ダミー");
+      warnings.join(" ／ ") + "　5 秒ごとに自動更新。データ源: " + (STATE._source || "dashboard_state.json");
   } catch (e) {
+    document.getElementById("summary").textContent = "⚠ 圧力とIPの更新失敗。表示中の値は前回値です";
     document.getElementById("footnote").textContent = "更新失敗: " + e;
   }
   try {
@@ -1884,6 +1921,19 @@ setInterval(refreshBeam, 3000);
 # ----------------------------------------------------------------------------
 # HTTP サーバー
 # ----------------------------------------------------------------------------
+def valid_label(body):
+    if body.get("klass") not in ("Normal", "Abnormal"):
+        return False
+    if os.environ.get("RECORD_RAW_DEMO") or not body.get("row_id"):
+        return False
+    cause = body.get("cause_no")
+    if body.get("klass") == "Abnormal" and (type(cause) is not int or cause not in range(3)):
+        return False
+    keys = ("ring", "record", "abort_time", "period", "beam_mode", "row_id")
+    return any(all(a.get(k) == body.get(k) for k in keys)
+               for a in load_state().get("anomalies", []))
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, body, ctype):
         self.send_response(code)
@@ -1893,13 +1943,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path.startswith("/api/label"):
+        if self.path == "/api/label":
             try:
                 n = int(self.headers.get("Content-Length", 0))
                 body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
             except Exception as e:
                 self._send(400, json.dumps({"ok": False, "error": "bad request: %s" % e}).encode("utf-8"),
                            "application/json; charset=utf-8")
+                return
+            if not isinstance(body, dict) or not valid_label(body):
+                self._send(409, b'{"ok":false,"error":"stale, demo or invalid label"}', "application/json")
                 return
             klass = body.get("klass")
             record = body.get("record")
@@ -1911,15 +1964,14 @@ class Handler(BaseHTTPRequestHandler):
             entry = {
                 "ts": datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
                 "ring": ring, "record": record,
-                "period": body.get("period"),
+                "period": body.get("period"), "beam_mode": body["beam_mode"],
+                "row_id": body["row_id"], "cause_no": body.get("cause_no"),
                 "abort_time": body.get("abort_time"),
                 "beam_at_check": body.get("beam_at_check"),
                 "klass": klass, "status": "queued",
             }
             try:
-                with open(LABEL_QUEUE, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                queued = sum(1 for _ in open(LABEL_QUEUE, encoding="utf-8"))
+                queued = enqueue(Path(LABEL_QUEUE), entry)
             except Exception as e:
                 self._send(500, json.dumps({"ok": False, "error": "保存に失敗: %s" % e}).encode("utf-8"),
                            "application/json; charset=utf-8")
@@ -1954,7 +2006,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.environ.get("RECORD_RAW_DEMO"):
                 state["_source"] = "デモ（合成データ）"
             else:
-                state["_source"] = "dashboard_state.json" if os.path.isfile(STATE_FILE) else "内蔵ダミーデータ"
+                state["_source"] = "dashboard_state.json" if os.path.isfile(STATE_FILE) else "未判定"
             self._send(200, json.dumps(state, ensure_ascii=False).encode("utf-8"),
                        "application/json; charset=utf-8")
         elif self.path.startswith("/api/temp_state"):
@@ -2017,13 +2069,10 @@ def main():
     # 二重起動防止（共用サーバーで複数立ち上げを防ぐ）。ロックはポートごとに分ける。
     # ポートを変えて（例: デモ確認用に別ポートで）起動する場合は、本番インスタンスの
     # ロックと衝突しないようにするため（同じ dashboard.py プロセス名でも別ポートなら共存可）。
-    try:
-        import singleton
-        lock = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dashboard.%d.lock" % port)
-        if not singleton.guard(lock, "dashboard.py", "ダッシュボード（ポート %d）" % port):
-            return
-    except Exception:
-        pass  # singleton が無くても起動はできる（ポート占有でも二重起動は実質防がれる）
+    import singleton
+    lock = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".dashboard.%d.lock" % port)
+    if not singleton.guard(lock, "dashboard.py", "ダッシュボード（ポート %d）" % port):
+        return
 
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -2031,7 +2080,7 @@ def main():
         print("ポート %d を開けませんでした（既に使用中かもしれません）: %s" % (port, ex))
         return
     src = ("デモ（合成データ）" if os.environ.get("RECORD_RAW_DEMO")
-           else ("dashboard_state.json" if os.path.isfile(STATE_FILE) else "内蔵ダミーデータ"))
+           else ("dashboard_state.json" if os.path.isfile(STATE_FILE) else "未判定"))
     print("SuperKEKB MR真空システム異常モニター（プロトタイプ）起動")
     print("  データ源: %s" % src)
     print("  ローカル:  http://localhost:%d" % port)

@@ -98,14 +98,15 @@ def judge_all(data):
     n_insufficient = sum(1 for r in results if r["severity"] is None)
     anomalies = [r for r in results if r["severity"] is not None and r["severity"] >= 1]
     anomalies.sort(key=lambda d: (-d["severity"], d["pv"]))
-    stats = {"n_judged": len(results), "n_insufficient": n_insufficient,
+    stats = {"n_total": len(results), "n_empty": sum(r["n_valid"] == 0 for r in results),
+             "n_judged": len(results) - n_insufficient, "n_insufficient": n_insufficient,
              "n_anomalies_sev3": sum(1 for r in anomalies if r["severity"] == 3),
              "n_anomalies_sev2": sum(1 for r in anomalies if r["severity"] == 2),
              "n_anomalies_sev1": sum(1 for r in anomalies if r["severity"] == 1)}
     return anomalies, stats
 
 
-def run_once(hours=DEFAULT_HOURS, interval_sec=flow_fetch.DEFAULT_INTERVAL, top=80,
+def run_once(hours=DEFAULT_HOURS, interval_sec=flow_fetch.DEFAULT_INTERVAL, top=None,
             out_path=DASH_STATE_FILE, end=None):
     """指定窓（既定は直近hours時間）を取得・全PV判定し flow_dashboard_state.json を書く。
     end を指定すると「直近」ではなくその時刻を終端とした過去の窓で判定する
@@ -115,16 +116,15 @@ def run_once(hours=DEFAULT_HOURS, interval_sec=flow_fetch.DEFAULT_INTERVAL, top=
         start = hours_before(end, hours)   # try内: 不正な--end指定でもクラッシュせずerror JSONを書く
         data = flow_fetch.fetch_history(start, end, interval_sec=interval_sec)
         anomalies, stats = judge_all(data)
-        # PVリスト自体は読めているのに、全PVが insufficient_data（=有効なサンプルが1点も
-        # 取れていない）なら「個々のセンサ故障」ではなく「アーカイバ自体がデータ取得を停止して
-        # いる」と判断できる（temp_headless.py と対の判定ロジック。dashboard.py 側が表示する）。
-        archiver_stopped = bool(stats["n_judged"] > 0 and stats["n_insufficient"] == stats["n_judged"])
+        if not data:
+            raise ValueError("流量計PVリストが空です")
+        archiver_stopped = stats["n_empty"] == stats["n_total"]
         block = {"window": {"start": start, "end": end, "hours": hours, "interval_sec": interval_sec},
                 "stats": stats, "n_anomalies": len(anomalies), "anomalies": anomalies[:top],
                 "archiver_stopped": archiver_stopped}
         if archiver_stopped:
             print("[flow_headless] 注意: PVリスト%d本に対し有効データが1点も取得できていない"
-                  "（アーカイバがデータ取得を停止している可能性）" % stats["n_judged"], flush=True)
+                  "（アーカイバがデータ取得を停止している可能性）" % stats["n_total"], flush=True)
         print("[flow_headless] 判定 %d本 sev3=%d sev2=%d sev1=%d（データ不足 %d 本）"
               % (stats["n_judged"], stats["n_anomalies_sev3"], stats["n_anomalies_sev2"],
                  stats["n_anomalies_sev1"], stats["n_insufficient"]), flush=True)
@@ -158,7 +158,7 @@ def main():
                     help="常駐ループの判定サイクル間隔[h]（既定 %g）" % DEFAULT_INTERVAL_HOURS)
     ap.add_argument("--hours", type=float, default=DEFAULT_HOURS, help="判定窓の長さ[h]（既定 %g）" % DEFAULT_HOURS)
     ap.add_argument("--interval", type=int, default=flow_fetch.DEFAULT_INTERVAL, help="取得サンプリング間隔[s]")
-    ap.add_argument("--top", type=int, default=80, help="保存する上位異常件数")
+    ap.add_argument("--top", type=int, default=None, help="保存する上位異常件数")
     ap.add_argument("--out", default=DASH_STATE_FILE)
     ap.add_argument("--end", default=None,
                     help="判定窓の終端を明示指定（YYYYMMDDhhmmss）。既定は「今」。"

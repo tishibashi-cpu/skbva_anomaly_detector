@@ -1,212 +1,144 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""apply_labels.py — ダッシュボードで溜めた教師ラベルを legacy 形式の学習データに反映する。
+"""Apply reviewed labels to exact archived FNN rows without running the GUI."""
 
-二段構えの「後処理」側。ダッシュボードの Save Normal/Abnormal ボタンは
-`label_queue.jsonl` に1行追記するだけ（材料計算はしない）。本スクリプトを【実機で人が】
-実行すると、キューの各ラベルについて、その abort timing 用の解析キャッシュ（.npz）を
-legacy のパイプラインで作り直し、legacy の Save_Manual_* を呼んで
-`{Ring}_Manual_{Normal|Abnormal}_Class2_Result_{Strg|Tail}_{WB|NB}.npy/.txt` に
-byte 互換の教師行を追記する。再学習は別途人手で。
-
-設計上の注意：
-- legacy（Anomaly_Detection_112p.py）は一行も書き換えず import して関数だけ呼ぶ
-  （detector_headless.py の足場 det/CCG_LIST/CCG_N/CONFIG を再利用）。
-- 教師行を作るには kblogrd で当時のデータを引き直す必要があるため、本スクリプトは実機
-  （kekb-co-user01 等）で実行すること。手元（kblogrd 無し）では取得段で失敗する。
-- 各エントリの処理後、キューの status を applied / error:… に更新して書き戻す
-  （applied は監査用に残す。再実行しても applied はスキップ）。
-
-使い方:
-  python apply_labels.py            # queued を順に処理して反映
-  python apply_labels.py --dry-run  # 何を処理するか一覧表示のみ（legacy は呼ばない）
-  python apply_labels.py --queue path/to/label_queue.jsonl
-"""
-
-import os
-import sys
-import json
+import argparse
+import csv
 import datetime
+import hashlib
+import json
+from pathlib import Path
+import uuid
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_QUEUE = os.path.join(HERE, "label_queue.jsonl")
+from monitor_io import DATA, ROOT, atomic, locked
+
+DEFAULT_QUEUE = ROOT / "label_queue.jsonl"
 
 
-def _read_queue(path):
-    rows = []
-    if not os.path.isfile(path):
-        return rows
-    with open(path, encoding="utf-8") as f:
-        for ln in f:
-            ln = ln.strip()
-            if not ln:
-                continue
-            try:
-                rows.append(json.loads(ln))
-            except Exception:
-                rows.append({"_raw": ln, "status": "error: parse failed"})
+def digest(row):
+    return hashlib.sha256(",".join(row).encode()).hexdigest()
+
+
+def enqueue(path, entry):
+    with locked(path):
+        rows = read_queue(path)
+        rows.append(dict(entry, id=uuid.uuid4().hex, status="queued"))
+        write_queue(path, rows)
+        return sum(r.get("status") == "queued" for r in rows)
+
+
+def read_queue(path):
+    if not path.exists():
+        return []
+    with path.open(encoding="utf-8") as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def write_queue(path, rows):
+    with atomic(path) as f:
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False), file=f)
+
+
+def read_pair(base):
+    import numpy as np
+
+    txt, npy = base.with_suffix(".txt"), base.with_suffix(".npy")
+    if not txt.exists() and not npy.exists():
+        return []
+    with txt.open(encoding="utf-8", newline="") as f:
+        rows = list(csv.reader(f))
+    if not rows or np.load(npy, allow_pickle=False).tolist() != rows:
+        raise ValueError("npy/txt mismatch: " + str(base))
     return rows
 
 
-def _write_queue(path, rows):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for r in rows:
-            if "_raw" in r and len(r) <= 2:
-                f.write(r["_raw"] + "\n")
-            else:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-    os.replace(tmp, path)
+def apply_one(entry, directory=DATA, dry=False):
+    import numpy as np
 
+    ring, beam, kind = (entry[k] for k in ("ring", "beam_mode", "klass"))
+    mode = {"Storage": "Strg", "Tail": "Tail"}[entry["period"]]
+    if (
+        ring not in ("HER", "LER")
+        or beam not in ("WB", "NB")
+        or (beam == "NB" and mode == "Tail")
+    ):
+        raise ValueError("invalid ring/beam")
+    opposite = {"Normal": "Abnormal", "Abnormal": "Normal"}[kind]
+    cause = entry.get("cause_no") if kind == "Abnormal" else 0
+    if type(cause) is not int or cause not in range(3):
+        raise ValueError("cause_no required (0–2)")
+    suffix = "_Class2_Result_%s_%s" % (mode, beam)
+    key = [entry["abort_time"], entry["record"]]
+    src = directory / (ring + "_FNN_Abnormal" + suffix)
+    with src.with_suffix(".txt").open(encoding="utf-8", newline="") as f:
+        reader = csv.reader(f)
+        header = next(reader)
+        matches = [r for r in reader if r[2:4] == key]
+    if len(matches) != 1 or digest(matches[0]) != entry["row_id"]:
+        raise ValueError("source missing, changed or ambiguous")
+    row = matches[0]
+    if (
+        len(header) != (26 if mode == "Strg" else 29)
+        or header[-1] != "Cause_no"
+        or len(row) != len(header)
+        or not np.isfinite(np.asarray(row[4:-1], float)).all()
+    ):
+        raise ValueError("invalid source features")
+    row[-1] = "%.2e" % cause
+    dest = directory / (ring + "_Manual_" + kind + suffix)
+    other = directory / (ring + "_Manual_" + opposite + suffix)
+    rows = read_pair(dest) or [header]
+    if rows[0] != header:
+        raise ValueError("schema mismatch")
 
-def _norm_period(p):
-    """period 表記を Storage / Tail に正規化。"""
-    if not p:
-        return "Storage"
-    p = str(p).lower()
-    if p.startswith("tail"):
-        return "Tail"
-    return "Storage"
+    def matching(values):
+        return [
+            r for r in values[1:] if r[2:4] == key or (r[0], r[3]) == (row[0], row[3])
+        ]
 
-
-def _apply_one(dh, entry):
-    """1エントリを legacy パイプラインで反映。成功で 'applied'、失敗で 'error: …' を返す。"""
-    det = dh.det
-    cfg = dh.CONFIG
-    ring = entry.get("ring")
-    record = entry.get("record")
-    klass = entry.get("klass")           # 'Normal' / 'Abnormal' = Save_Class
-    abort_timing = entry.get("abort_time")
-    period = _norm_period(entry.get("period"))
-
-    if ring not in ("LER", "HER"):
-        return "error: bad ring"
-    if klass not in ("Normal", "Abnormal"):
-        return "error: bad klass"
-    if not record or not abort_timing:
-        return "error: record/abort_time 欠落"
-
-    List_Para = dh.CCG_LIST[ring]
-    CCG_n = dh.CCG_N[ring]
-    Method = cfg["Method"]
-
-    # (a) 日付範囲とビーム有無
-    No_Beam, err = det.Define_Date_Range(
-        abort_timing, List_Para, cfg["Run_Mode"], cfg["Auto_Mode"],
-        cfg["Cns_Mode"], cfg["Arun"], cfg["Hadv"], cfg["Last_Refd"], cfg["Ref_Pd"])
-    No_STD_Abort = 1 if err == "No_STD_Abort" else 0
-    if err not in ("none", "No_STD_Abort"):
-        return "error: Define_Date_Range=%s" % err
-
-    if period == "Tail":
-        if No_Beam != 0:
-            return "error: Tail はビームなし時は非対応"
-        if No_STD_Abort == 1:
-            return "error: 基準にアボートが無く Tail 基準を作れない"
-        # STD/CHK/DIF（Tail）を用意してから Save_Manual_Tail
-        _, e = det.Get_Fit_STD_Strg(List_Para, Method, cfg["Ref_Pd"], CCG_n)
-        if e != "none":
-            return "error: STD_Strg=%s" % e
-        det.Get_Fit_STD_Tail(List_Para, Method)
-        _, e = det.Get_Fit_CHK_Strg(Method, cfg["Check_Record_Name"], "CHK_Strg",
-                                    List_Para, abort_timing, CCG_n)
-        if e != "none":
-            return "error: CHK_Strg=%s" % e
-        _, e = det.Get_Fit_CHK_Tail(Method, cfg["Check_Record_Name"], "CHK_Tail",
-                                    List_Para, abort_timing)
-        if e != "none":
-            return "error: CHK_Tail=%s" % e
-        _, e = det.Get_DIF_Strg(List_Para, CCG_n)
-        if e != "none":
-            return "error: DIF_Strg=%s" % e
-        _, e = det.Get_DIF_Tail(List_Para)
-        if e != "none":
-            return "error: DIF_Tail=%s" % e
-        det.Save_Manual_Tail(None, Method, "DIF_Tail", List_Para, record, klass, abort_timing)
-        return "applied"
-
-    # period == Storage
-    if No_Beam == 0:
-        _, e = det.Get_Fit_STD_Strg(List_Para, Method, cfg["Ref_Pd"], CCG_n)
-        if e != "none":
-            return "error: STD_Strg=%s" % e
-        _, e = det.Get_Fit_CHK_Strg(Method, cfg["Check_Record_Name"], "CHK_Strg",
-                                    List_Para, abort_timing, CCG_n)
-        if e != "none":
-            return "error: CHK_Strg=%s" % e
-        _, e = det.Get_DIF_Strg(List_Para, CCG_n)
-        if e != "none":
-            return "error: DIF_Strg=%s" % e
-        det.Save_Manual_Strg(None, Method, "DIF_Strg", List_Para, record, klass, abort_timing)
-        return "applied"
-    else:
-        _, e = det.Get_Fit_STD_Strg_NB(List_Para, Method, cfg["Ref_Pd"], CCG_n)
-        if e != "none":
-            return "error: STD_Strg_NB=%s" % e
-        _, e = det.Get_Fit_CHK_Strg_NB(Method, cfg["Check_Record_Name"], "CHK_Strg",
-                                       List_Para, abort_timing, CCG_n)
-        if e != "none":
-            return "error: CHK_Strg_NB=%s" % e
-        _, e = det.Get_DIF_Strg_NB(List_Para, CCG_n)
-        if e != "none":
-            return "error: DIF_Strg_NB=%s" % e
-        det.Save_Manual_Strg_NB(None, Method, "DIF_Strg", List_Para, record, klass, abort_timing)
-        return "applied"
-
-
-def main(argv):
-    queue = DEFAULT_QUEUE
-    if "--queue" in argv:
-        queue = argv[argv.index("--queue") + 1]
-    dry = "--dry-run" in argv
-
-    rows = _read_queue(queue)
-    todo = [r for r in rows if r.get("status") == "queued"]
-    print("キュー: %s（全 %d 行、未処理 %d 行）" % (queue, len(rows), len(todo)))
-    if not todo:
-        print("処理対象なし。")
-        return 0
-
+    if matching(read_pair(other)):
+        raise ValueError("opposite class exists")
+    hits = matching(rows)
+    if hits == [row]:
+        return "duplicate"
+    if hits:
+        raise ValueError("conflicting existing label")
     if dry:
-        for r in todo:
-            print("  [dry] %s %s %s %s @%s"
-                  % (r.get("klass"), r.get("ring"), r.get("record"),
-                     _norm_period(r.get("period")), r.get("abort_time")))
-        print("--dry-run のため legacy は呼んでいません。")
-        return 0
+        return "ready"
+    rows.append(row)
+    with atomic(dest.with_suffix(".npy"), binary=True) as f:
+        np.save(f, np.asarray(rows), allow_pickle=False)
+    with atomic(dest.with_suffix(".txt")) as f:
+        np.savetxt(f, np.asarray(rows), fmt="%s", delimiter=",")
+    if read_pair(dest) != rows:
+        raise ValueError("verification failed")
+    return "applied"
 
-    # legacy 足場（detector_headless）を import。実機以外では失敗しうる。
-    try:
-        import detector_headless as dh
-    except Exception as ex:
-        print("detector_headless を import できませんでした（実機で実行してください）: %s" % ex)
-        return 2
 
-    applied = failed = 0
-    for r in rows:
-        if r.get("status") != "queued":
-            continue
-        try:
-            st = _apply_one(dh, r)
-        except Exception as ex:
-            st = "error: %s" % ex
-        r["status"] = st
-        r["applied_ts"] = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
-        if st == "applied":
-            applied += 1
-            print("  ✓ %s %s %s @%s" % (r.get("klass"), r.get("ring"),
-                                        r.get("record"), r.get("abort_time")))
-        else:
-            failed += 1
-            print("  ✗ %s %s %s @%s → %s" % (r.get("klass"), r.get("ring"),
-                                             r.get("record"), r.get("abort_time"), st))
-        # 1件ごとに書き戻し（途中で落ちても進捗が残る）
-        _write_queue(queue, rows)
-
-    print("完了: 反映 %d 件 / 失敗 %d 件。学習データに追記しました（再学習は別途）。"
-          % (applied, failed))
-    return 0
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--queue", type=Path, default=DEFAULT_QUEUE)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    path = args.queue.resolve()
+    failed = False
+    with locked(ROOT / "dashboard_state.json"), locked(path):
+        rows = read_queue(path)
+        for entry in rows:
+            if entry.get("status") != "queued":
+                continue
+            try:
+                result = apply_one(entry, dry=args.dry_run)
+            except Exception as exc:
+                failed = True
+                result = "error: " + str(exc)
+            print(entry.get("record"), entry.get("abort_time"), result)
+            if not args.dry_run:
+                entry.update(
+                    status=result, processed_at=datetime.datetime.now().isoformat()
+                )
+                write_queue(path, rows)
+    return int(failed)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    raise SystemExit(main())

@@ -70,10 +70,10 @@ _mb.showerror = _suppress
 
 # ── ディレクトリ構成 ──────────────────────────────────────────────────
 #   HERE/                    ← このスクリプト・state_builder・dashboard・CSV
-#   HERE/legacy/             ← 末次プログラム本体 + 実行時データ(モデル/.sh/結果ファイル)
+#   HERE/legacy/             ← 末次プログラム本体 + 固定資材。運用結果は runtime_ccg/
 # 末次プログラムは I/O をすべて CWD 相対で行う（'sh LERD01CCG.sh ...'、
 # load_model('model_*.h5')、np.save('*_Result_*') など）。そのため判定を回す前に
-# CWD を legacy/ へ移す。一方、CSV と dashboard_state.json はトップに置くので、
+# CWD を runtime_ccg/ へ移す。一方、CSV と dashboard_state.json はトップに置くので、
 # それらは __file__ 基準の絶対パスで参照し、chdir の影響を受けないようにする。
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEGACY_DIR = os.path.join(HERE, "legacy")
@@ -82,20 +82,19 @@ LEGACY_DIR = os.path.join(HERE, "legacy")
 STATUS_FILE = os.path.join(HERE, "detector_status.json")
 
 
-def _record_status(ring, no_beam, check_time):
-    """detector_status.json にこのリングの検知時刻・ビーム有無を記録する。"""
+from monitor_io import read_json, locked, prepare_data, publish
+
+
+def _record_status(ring, **updates):
     import json
     try:
         with open(STATUS_FILE, encoding="utf-8") as f:
-            st = json.load(f)
-    except Exception:
-        st = {}
-    st[ring] = {"check_time": check_time, "beam_on": (no_beam == 0)}
-    try:
-        with open(STATUS_FILE, "w", encoding="utf-8") as f:
-            json.dump(st, f, ensure_ascii=False, indent=2)
-    except Exception as ex:
-        print("[%s] detector_status 書き込み失敗: %s" % (ring, ex))
+            status = json.load(f)
+    except FileNotFoundError:
+        status = {}
+    status.setdefault(ring, {}).update(updates)
+    publish(STATUS_FILE, status)
+
 
 # 112p を import（`if __name__ == "__main__"` ブロックは実行されない＝Tk()もmainloopも起動しない）
 # 末次さんの本体はファイル名・中身とも無改変のまま legacy/ に置く。
@@ -109,7 +108,7 @@ import state_builder
 import ccg_pv
 
 # 監視 CCG リストは CSV（最新の監視対象）から読む。CSV はトップに置く。
-# chdir で CWD が legacy/ に移っても読めるよう、絶対パスにしておく。
+# chdir で CWD が runtime_ccg/ に移っても読めるよう、絶対パスにしておく。
 LER_CSV = os.path.join(HERE, "pv_info", "LER_CCG_PV.csv")
 HER_CSV = os.path.join(HERE, "pv_info", "HER_CCG_PV.csv")
 _LER_PV = ccg_pv.load_side_rooms(LER_CSV)
@@ -121,7 +120,7 @@ det.Make_LER_Record = lambda _lst: ccg_pv.load_side_rooms(LER_CSV)
 det.Make_HER_Record = lambda _lst: ccg_pv.load_side_rooms(HER_CSV)
 
 # 末次プログラムの CWD 相対 I/O を legacy/ に向ける（モデル・.sh・結果ファイル一式）。
-os.chdir(LEGACY_DIR)
+os.chdir(prepare_data())
 
 # ── 2. 設定（GUI 入力の代わり）─────────────────────────────────────────
 
@@ -370,99 +369,58 @@ def run_check(ring, abort_timing):
     if not CCG_n or len(CCG_n) != 12:
         raise RuntimeError("CCG_N['%s'] が取得できていません（PVリスト取得を確認）。" % ring)
 
-    # (a) 日付範囲とビーム有無
-    #   No_Beam=1: ビームなし(シャットダウン中等) / 0: ビームあり
-    #   Define_Date_Range が 'No_STD_Abort' を返す＝基準期間にアボートが無く Tail 基準が
-    #   作れない。これはエラーではなく No_STD_Abort=1 として扱い、Tail 解析を省いて続行する。
-    No_Beam, err = det.Define_Date_Range(
+    def checked(fn, *args):
+        _, error = fn(*args)
+        if error != "none":
+            raise RuntimeError("%s: %s" % (fn.__name__, error))
+
+    nb, result = det.Define_Date_Range(
         abort_timing, List_Para, cfg["Run_Mode"], cfg["Auto_Mode"],
         cfg["Cns_Mode"], cfg["Arun"], cfg["Hadv"], cfg["Last_Refd"], cfg["Ref_Pd"])
-    No_STD_Abort = 0
-    if err == "No_STD_Abort":
-        No_STD_Abort = 1
-    elif err != "none":
-        print("[%s] Define_Date_Range: %s" % (ring, err))
-        return
-    # 現在状態（検知時刻・ビーム有無）を記録 → state_builder がヘッダ/実時刻フィルタに使う
-    _record_status(ring, No_Beam, abort_timing)
+    if result not in ("none", "No_STD_Abort") or nb not in (0, 1):
+        raise RuntimeError("Define_Date_Range: %s" % result)
+    method, record = cfg["Method"], cfg["Check_Record_Name"]
+    args = (List_Para, cfg["File_Save_Para"], cfg["Plot_Para"], abort_timing)
+    classifier = (cfg["Class_Method"], record)
+    checked(det.Get_Fit_STD_Strg_NB if nb else det.Get_Fit_STD_Strg,
+            List_Para, method, cfg["Ref_Pd"], CCG_n)
+    checked(det.Get_Fit_CHK_Strg_NB if nb else det.Get_Fit_CHK_Strg,
+            method, record, "CHK_Strg", List_Para, abort_timing, CCG_n)
+    checked(det.Get_DIF_Strg_NB if nb else det.Get_DIF_Strg, List_Para, CCG_n)
+    find = det.Find_Abnormal_Strg_NB if nb else det.Find_Abnormal_Strg
+    n = find(method, "DIF_Strg", *args, *classifier)
+    print("[%s] Storage 異常 %s 件" % (ring, n))
+    def verify(mode):
+        if not any(r[2] == abort_timing for kind in ("Normal", "Abnormal")
+                   for r in state_builder._read_result(ring, mode, kind, "NB" if nb else "WB")
+                   if len(r) > 3):
+            raise RuntimeError("%s: 今回の保存行なし" % mode)
 
-    if No_Beam == 0:
-        # ── ビームあり ─────────────────────────────────────────
-        # (b) 基準データ Storage
-        _, e = det.Get_Fit_STD_Strg(List_Para, cfg["Method"], cfg["Ref_Pd"], CCG_n)
-        if e != "none":
-            print("[%s] STD_Strg: %s" % (ring, e)); return
-        # 基準にアボートがあったときだけ Tail 基準を取る（No_STD_Abort==0）
-        if No_STD_Abort == 0:
-            det.Get_Fit_STD_Tail(List_Para, cfg["Method"])
-
-        # (c) 調査データ Storage（エラーでも return せず、後段で Error_fcs によりゲート）
-        _, Error_fcs = det.Get_Fit_CHK_Strg(cfg["Method"], cfg["Check_Record_Name"],
-                                            "CHK_Strg", List_Para, abort_timing, CCG_n)
-        # 調査データ Tail（基準にアボートがあったときだけ）。'No Tail Data' なら Cn_Beam=1
-        Cn_Beam = 0
-        Error_fct = "none"
-        if No_STD_Abort == 0:
-            _, Error_fct = det.Get_Fit_CHK_Tail(cfg["Method"], cfg["Check_Record_Name"],
-                                                "CHK_Tail", List_Para, abort_timing)
-            if Error_fct == "No Tail Data":
-                Cn_Beam = 1
-
-        # (d) 差分＋判定（結果はここで蓄積ファイルに保存される）
-        if Error_fcs == "none" and Error_fct == "none":
-            # Storage も Tail も有り → 両方判定
-            _, e = det.Get_DIF_Strg(List_Para, CCG_n)
-            if e == "none":
-                n = det.Find_Abnormal_Strg(cfg["Method"], "DIF_Strg", List_Para,
-                        cfg["File_Save_Para"], cfg["Plot_Para"], abort_timing,
-                        cfg["Class_Method"], cfg["Check_Record_Name"])
-                print("[%s] Storage 異常 %s 件" % (ring, n))
-            if No_STD_Abort == 0:
-                _, e = det.Get_DIF_Tail(List_Para)
-                if e == "none":
-                    n = det.Find_Abnormal_Tail(cfg["Method"], "DIF_Tail", List_Para,
-                            cfg["File_Save_Para"], cfg["Plot_Para"], abort_timing,
-                            cfg["Class_Method"], cfg["Check_Record_Name"])
-                    print("[%s] Tail 異常 %s 件" % (ring, n))
-        elif Error_fcs == "none" and (Cn_Beam == 1 or No_STD_Abort == 1):
-            # Storage のみ（今フィルに Tail データ無し or 基準にアボート無し）
-            _, e = det.Get_DIF_Strg(List_Para, CCG_n)
-            if e == "none":
-                n = det.Find_Abnormal_Strg(cfg["Method"], "DIF_Strg", List_Para,
-                        cfg["File_Save_Para"], cfg["Plot_Para"], abort_timing,
-                        cfg["Class_Method"], cfg["Check_Record_Name"])
-                print("[%s] Storage 異常 %s 件（Tailなし: Cn_Beam=%d No_STD_Abort=%d）"
-                      % (ring, n, Cn_Beam, No_STD_Abort))
-        else:
-            print("[%s] CHK_Strg エラーのため判定スキップ: %s" % (ring, Error_fcs))
+    verify("Strg")
+    _record_status(ring, check_time=abort_timing, beam_on=not nb, error=None,
+                   tail_status="pending")
+    if nb:
+        det.Find_Abnormal_Tail_NB(method, "DIF_Tail", *args)
+        _record_status(ring, tail_status="NB", tail_time=None)
+    elif result == "No_STD_Abort":
+        _record_status(ring, tail_status=result)
     else:
-        # ── ビームなし（No-beam）─────────────────────────────────
-        _, e = det.Get_Fit_STD_Strg_NB(List_Para, cfg["Method"], cfg["Ref_Pd"], CCG_n)
-        if e != "none":
-            print("[%s] STD_Strg_NB: %s（kblog データが無いかも）" % (ring, e)); return
-        # CHK_NB はエラーでも return せず、Error_fcs でゲート（legacy と同じ）
-        _, Error_fcs = det.Get_Fit_CHK_Strg_NB(cfg["Method"], cfg["Check_Record_Name"],
-                                               "CHK_Strg", List_Para, abort_timing, CCG_n)
-        if Error_fcs == "none":
-            _, e = det.Get_DIF_Strg_NB(List_Para, CCG_n)
-            if e == "none":
-                det.Find_Abnormal_Strg_NB(cfg["Method"], "DIF_Strg", List_Para,
-                    cfg["File_Save_Para"], cfg["Plot_Para"], abort_timing,
-                    cfg["Class_Method"], cfg["Check_Record_Name"])
-                det.Find_Abnormal_Tail_NB(cfg["Method"], "DIF_Tail", List_Para,
-                    cfg["File_Save_Para"], cfg["Plot_Para"], abort_timing)
-        else:
-            print("[%s] CHK_Strg_NB エラー: %s" % (ring, Error_fcs))
-        print("[%s] No-beam チェック完了" % ring)
+        checked(det.Get_Fit_STD_Tail, List_Para, method)
+        _, err = det.Get_Fit_CHK_Tail(method, record, "CHK_Tail", List_Para, abort_timing)
+        if err == "No Tail Data":
+            _record_status(ring, tail_status=err)
+            return
+        if err != "none":
+            raise RuntimeError("Get_Fit_CHK_Tail: %s" % err)
+        checked(det.Get_DIF_Tail, List_Para)
+        n = det.Find_Abnormal_Tail(method, "DIF_Tail", *args, *classifier)
+        print("[%s] Tail 異常 %s 件" % (ring, n))
+        verify("Tail")
+        _record_status(ring, tail_status="ok", tail_time=abort_timing)
 
 
 def rebuild_json():
-    """判定結果（蓄積ファイル）から dashboard_state.json を更新する。"""
-    state = state_builder.build_state()
-    import json
-    with open(state_builder.OUT, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    print("dashboard_state.json 更新（異常 %d 件）" % len(state["anomalies"]))
+    state_builder.main()
 
 
 def run_ip_judge(window_h=IP_JUDGE_WINDOW_H, end_override=None):
@@ -484,6 +442,16 @@ def run_ip_judge(window_h=IP_JUDGE_WINDOW_H, end_override=None):
     if not IP_JUDGE_ENABLE:
         return
     import json
+    def mark_unavailable(reason):
+        try:
+            saved = read_json(IP_JUDGE_STATE_FILE)
+        except FileNotFoundError:
+            saved = []
+        items = {v["ring"]: v for v in (saved if isinstance(saved, list) else [saved])}
+        for name in ("LER", "HER"):
+            items.setdefault(name, {"ring": name, "pumps": []})["error"] = reason
+        publish(IP_JUDGE_STATE_FILE, list(items.values()))
+
     if not IP_JUDGE_ROLLING and not os.path.isfile(IP_MODELS_FILE):
         if not _ip_judge_state["warned_no_model"]:
             print("[ip_judge] %s が無いためスキップ。先に一度 learn してください:\n"
@@ -491,10 +459,12 @@ def run_ip_judge(window_h=IP_JUDGE_WINDOW_H, end_override=None):
                   "  python ip_judge.py learn HER <健全開始> <健全終了> --interval 300 --robust --out ip_models.json"
                   % os.path.basename(IP_MODELS_FILE), flush=True)
             _ip_judge_state["warned_no_model"] = True
+        mark_unavailable("モデル未学習")
         return
     try:
         import ip_judge
     except Exception as ex:
+        mark_unavailable("import 失敗")
         print("[ip_judge] import 失敗（実機で確認）: %s" % ex, flush=True)
         return
 
@@ -528,39 +498,47 @@ def run_ip_judge(window_h=IP_JUDGE_WINDOW_H, end_override=None):
         print("[ip_judge] ローリング基準 %s〜%s（%g日前まで×%g日）学習完了"
               % (rs, re_, IP_REF_LAST_DAYS, IP_REF_DAYS), flush=True)
 
+    try:
+        with open(IP_JUDGE_STATE_FILE, encoding="utf-8") as f:
+            old = json.load(f)
+        previous = {r["ring"]: r for r in (old if isinstance(old, list) else [old])}
+    except FileNotFoundError:
+        previous = {}
     results = []
     for ring in ("LER", "HER"):
         try:
             res = ip_judge.judge(ring, s, e, interval_sec=IP_JUDGE_INTERVAL,
                                  models_path=models_path)
+            if not res["pumps"]:
+                raise ValueError("有効データなし")
             results.append(res)
             sm = res.get("summary", {})
             print("[ip_judge] %s sev3=%s sev2=%s sev1=%s [acute=%s chronic=%s]"
                   % (ring, sm.get("sev3"), sm.get("sev2"), sm.get("sev1"),
                      sm.get("acute"), sm.get("chronic")), flush=True)
         except Exception as ex:
+            previous.setdefault(ring, {"ring": ring, "pumps": []})["error"] = str(ex)
             print("[ip_judge] %s 判定失敗: %s" % (ring, ex), flush=True)
 
     # sev3 の累積カウント（CCG 同様、持続して出るものだけを表示するため）。
     # sev3 のサイクルで +1、そうでなければ -1（下限0）。ヒステリシスを持たせる。
     try:
-        counts = json.load(open(IP_JUDGE_COUNTS_FILE, encoding="utf-8")) \
+        counts = read_json(IP_JUDGE_COUNTS_FILE) \
                  if os.path.isfile(IP_JUDGE_COUNTS_FILE) else {}
-    except Exception:
+    except FileNotFoundError:
         counts = {}
     for res in results:
         ring = res.get("ring")
         rc = counts.setdefault(ring, {})
         sev3_pvs = {p["pv"] for p in res.get("pumps", []) if p.get("severity", 0) >= 3}
-        for pv in set(rc) | sev3_pvs:
+        for pv in {p["pv"] for p in res["pumps"]}:
             rc[pv] = min(99, rc.get(pv, 0) + 1) if pv in sev3_pvs else max(0, rc.get(pv, 0) - 1)
             if rc[pv] == 0:
                 del rc[pv]
         for p in res.get("pumps", []):
             p["count"] = rc.get(p["pv"], 0)   # 表示側の累積ゲートに使う
     try:
-        with open(IP_JUDGE_COUNTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(counts, f, ensure_ascii=False, indent=1)
+        publish(IP_JUDGE_COUNTS_FILE, counts)
     except Exception as ex:
         print("[ip_judge] カウント保存失敗: %s" % ex, flush=True)
 
@@ -568,33 +546,33 @@ def run_ip_judge(window_h=IP_JUDGE_WINDOW_H, end_override=None):
     # 表示は state_builder 側でゲート(sev3+count)した PV のみ使う。ここでは現在カウント>0 の
     # PV をすべて IP_HISTORY_MAX 件まで保持し、0 に戻った PV は履歴ごと忘れる（肥大化防止）。
     try:
-        hist = json.load(open(IP_JUDGE_HISTORY_FILE, encoding="utf-8")) \
+        hist = read_json(IP_JUDGE_HISTORY_FILE) \
                if os.path.isfile(IP_JUDGE_HISTORY_FILE) else {}
-    except Exception:
+    except FileNotFoundError:
         hist = {}
-    for ring in (r.get("ring") for r in results):
+    for res in results:
+        ring = res["ring"]
         rc = counts.get(ring, {})
         rh = hist.setdefault(ring, {})
-        for pv in set(rh) | set(rc):                  # 既存履歴 ∪ 現在カウント有り
+        for pv in {p["pv"] for p in res["pumps"]} & (set(rh) | set(rc)):                  # 既存履歴 ∪ 現在カウント有り
             seq = rh.get(pv, [])
             seq.append(int(rc.get(pv, 0)))
             rh[pv] = seq[-IP_HISTORY_MAX:]
             if rc.get(pv, 0) == 0 and not any(rh[pv]):  # ずっと 0 なら忘れる
                 del rh[pv]
     try:
-        with open(IP_JUDGE_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(hist, f, ensure_ascii=False, indent=1)
+        publish(IP_JUDGE_HISTORY_FILE, hist)
     except Exception as ex:
         print("[ip_judge] 履歴保存失敗: %s" % ex, flush=True)
 
-    if results:
-        try:
-            with open(IP_JUDGE_STATE_FILE, "w", encoding="utf-8") as f:
-                json.dump(results, f, ensure_ascii=False, indent=1)
-            print("[ip_judge] %s を更新（窓 %s〜%s）"
-                  % (os.path.basename(IP_JUDGE_STATE_FILE), s, e), flush=True)
-        except Exception as ex:
-            print("[ip_judge] 保存失敗: %s" % ex, flush=True)
+    for res in results:
+        ring = res["ring"]
+        observed = {p["pv"] for p in res["pumps"]}
+        for p in previous.get(ring, {}).get("pumps", []):
+            if p["pv"] not in observed:
+                res["pumps"].append(dict(p, stale=True))
+        previous[ring] = res
+    publish(IP_JUDGE_STATE_FILE, list(previous.values()), default=ip_judge._json_default)
 
 
 def _maybe_run_ip_judge(force=False, window_h=None, end_override=None):
@@ -765,18 +743,22 @@ def _run_ring(ring, now):
     """1リング分を実行し、所要時間を表示して JSON を更新する。"""
     t0 = time.time()
     print("[%s] チェック開始 %s ..." % (ring, now), flush=True)
-    try:
-        run_check(ring, now)
-    except Exception as ex:
-        # 完全なトレースバックを出す（chr() 例外などの発生箇所を特定するため）
-        import traceback
-        print("[%s] run_check 例外: %s" % (ring, ex), flush=True)
-        print("---- トレースバック（ここから）----", flush=True)
-        traceback.print_exc(file=sys.stdout)
-        sys.stdout.flush()
-        print("---- トレースバック（ここまで）----", flush=True)
-    rebuild_json()  # このリングまでの結果で dashboard_state.json を更新
-    print("[%s] 完了（%.0f 秒）" % (ring, time.time() - t0), flush=True)
+    import traceback
+    success = True
+    with locked(state_builder.OUT):
+        _record_status(ring, attempt=now, error="判定中")
+        try:
+            run_check(ring, now)
+        except Exception as ex:
+            success = False
+            traceback.print_exc(file=sys.stdout)
+            st = state_builder.load_status().get(ring, {})
+            tail = st.get("tail_status") == "pending"
+            _record_status(ring, error=str(ex) or type(ex).__name__,
+                           tail_status="failed" if tail else st.get("tail_status"))
+        publish(state_builder.OUT, state_builder.build_state())
+    print("[%s] %s（%.0f 秒）" % (ring, "完了" if success else "判定失敗", time.time() - t0), flush=True)
+    return success
 
 
 # アボートPV（実機の Channel Access）。アボート時にこれが非0になる。
@@ -796,6 +778,9 @@ def watch_aborts(delay_min=3, debounce_min=30, interval_h=4):
     st = {ring: {"first": True, "last_run": datetime.datetime(2000, 1, 1)}
           for ring in ABORT_PV}
     run_lock = threading.Lock()   # LER/HER の検知を直列化（競合防止）
+
+    pending = {}
+    abort_timers = set()
 
     def do_check(ring, when):
         with run_lock:
@@ -820,6 +805,8 @@ def watch_aborts(delay_min=3, debounce_min=30, interval_h=4):
                   % (ring, delay_min), flush=True)
             t = threading.Timer(delay_min * 60, do_check, args=(ring, now))
             t.daemon = True
+            abort_timers.difference_update([x for x in abort_timers if not x.is_alive()])
+            abort_timers.add(t)
             t.start()
         return cb
 
@@ -856,12 +843,15 @@ def watch_aborts(delay_min=3, debounce_min=30, interval_h=4):
                     (_maybe_run_temp_judge, _temp_judge_state, TEMP_JUDGE_EVERY_SEC),
                     (_maybe_run_equipment_judge, _equipment_judge_state, EQUIPMENT_JUDGE_EVERY_SEC),
                     (_maybe_run_flow_judge, _flow_judge_state, FLOW_JUDGE_EVERY_SEC)):
-                if _due(state, every):
-                    threading.Timer(STAGE_STAGGER_SEC * stage,
-                                    lambda fn=maybe_fn: threading.Thread(
-                                        target=fn, daemon=True).start()).start()
-                    stage += 1   # 期限が来ているものだけを詰めて段階分散（無駄な待ち時間を作らない）
+                if _due(state, every) and not (maybe_fn in pending and pending[maybe_fn].is_alive()):
+                    timer = threading.Timer(STAGE_STAGGER_SEC * stage, maybe_fn)
+                    timer.daemon = True
+                    pending[maybe_fn] = timer
+                    timer.start()
+                    stage += 1
     except KeyboardInterrupt:
+        for timer in list(pending.values()) + list(abort_timers):
+            timer.cancel()
         print("\n監視を停止しました")
 
 
@@ -891,15 +881,9 @@ def loop_interval(interval_sec=4 * 3600):
 
 if __name__ == "__main__":
     # 二重起動防止（共用サーバーで検知を同時に複数走らせない）
-    try:
-        import singleton
-        _lock = os.path.join(HERE, ".detector.lock")
-        if not singleton.guard(_lock, "detector_headless.py", "検知プログラム"):
-            sys.exit(1)
-    except SystemExit:
-        raise
-    except Exception:
-        pass
+    import singleton
+    if not singleton.guard(os.path.join(HERE, ".detector.lock"), "detector_headless.py", "検知プログラム"):
+        sys.exit(1)
 
     #   --once     1回だけ検知して終了
     #   --ip-judge イオンポンプ judge だけ1回実行（ip_judge_state.json 更新・初回投入/テスト用）
@@ -948,14 +932,18 @@ if __name__ == "__main__":
     elif "--once" in sys.argv:
         now = _check_now()
         t_all = time.time()
+        failures = []
         for ring in ("LER", "HER"):
-            _run_ring(ring, now)   # リングごとに JSON 更新（片方終わればすぐ表示に反映）
+            if not _run_ring(ring, now):
+                failures.append(ring)
         _maybe_run_ip_judge(force=True)        # イオンポンプ judge も1回（モデルがあれば）
         _maybe_run_temp_judge(force=True)      # 温度計 judge も1回
         _maybe_run_equipment_judge(force=True) # 機器劣化 judge も1回（learn済みリングがあれば）
         _maybe_run_flow_judge(force=True)      # 流量計 judge も1回
         print("=== --once 完了（合計 %.0f 秒）dashboard_state.json を更新しました ==="
               % (time.time() - t_all), flush=True)
+        if failures:
+            sys.exit("CCG 判定失敗: " + ", ".join(failures))
     elif "--watch" in sys.argv:
         log_resource_usage(force=True)   # 起動直後の基準値（再起動のたびにログへ残る）
         watch_aborts()

@@ -183,9 +183,9 @@ Host ckdash
 **「圧力異常検知」タブ**
 
 **サマリーカード**
-- **監視中の真空計**：見張っている台数（例 605、内訳 LER 308 / HER 297）。
+- **監視中の真空計**：見張っている台数（例 606、内訳 LER 308 / HER 298）。
 - **要注意 (≥6) / 注意 (3–5)**：直近で挙がっている真空計の件数。
-- **状態**：要注意が1件でもあれば ALERT、なければ OK。
+- **状態**：要注意が1件でもあれば ALERT。未判定・判定失敗時は未確認、それ以外は OK。
 
 **検知された異常（カウントの多い順）**
 - 真空計名・リング・側室（D01〜D12）・モード（Storage＝蓄積中／Tail＝アボート直後）。
@@ -270,7 +270,7 @@ detector_headless.py      *_Result_*    state_builder.py   dashboard.py
 ~/skbva_anomaly_detector/                            ← ここから各プログラムを起動
 ├── detector_headless.py             検知本体を GUI なしで回す（実機: EPICS/kblogrd 必要）。
 │                                     CCG判定に加え、IP judge・温度計judgeも段階分散して相乗り実行する
-├── state_builder.py                 legacy/ の結果ファイル → dashboard_state.json
+├── state_builder.py                 runtime_ccg/ の結果ファイル → dashboard_state.json
 ├── dashboard.py                     JSON をブラウザ配信（:18050）。5タブ（圧力/イオンポンプ/温度計/機器劣化/流量計）。
 │                                     Save Normal/Abnormal ボタンは label_queue.jsonl に追記。
 │                                     --port / DASHBOARD_PORT で別ポート起動可（本番と共存できる）
@@ -335,7 +335,8 @@ detector_headless.py      *_Result_*    state_builder.py   dashboard.py
 │                                     書く。dashboard.py の「流量計異常検知」タブが読む（実行時生成）※拡張
 ├── dashboard_state.json             ← state_builder が生成
 ├── README.md
-└── legacy/                          末次プログラム本体＋実行時データ
+├── runtime_ccg/                     ヘッドレスの運用履歴・教師データ・作業ファイル（Git管理外）
+└── legacy/                          末次プログラム本体・固定資材・同梱履歴
     ├── Anomaly_Detection_112p.py            （末次さんのオリジナル。使われていない接続処理の設定値を空にした以外は無改変）
     ├── model_*.h5 (6)・sms_*.txt (6)・ALL_SDM_* (6) … モデル/標準化/SGM重み
     ├── *.sh (25)・No_*.png (3)
@@ -346,7 +347,7 @@ detector_headless.py      *_Result_*    state_builder.py   dashboard.py
   CCGの検知サイクルに、IP judge・温度計judge・機器劣化judge・流量計judgeを段階分散
   （`STAGE_STAGGER_SEC`、既定5分間隔）させて相乗り実行する（機器劣化judgeのみ既定で1日おき、
   流量計judgeはCCG/IP/温度計と同じ4hおき、詳細は第II部 7 章）。
-- **state_builder.py**：検知が書いた蓄積ファイル（`legacy/`）を読んで `dashboard_state.json` を作る（読み取り専用）。
+- **state_builder.py**：検知が書いた蓄積ファイル（`runtime_ccg/`）を読んで `dashboard_state.json` を作る（読み取り専用）。
 - **dashboard.py**：その JSON（＋ `temp_detector/temp_dashboard_state.json`、`temp_detector/temp_equipment_state.json`、
   `flow_detector/flow_dashboard_state.json`）を読んでブラウザに表示する（ポート 18050、`--port`/`DASHBOARD_PORT` で変更可）。
 - **ccg_pv.py**：監視 CCG リストを CSV から読む。
@@ -359,7 +360,7 @@ detector_headless.py      *_Result_*    state_builder.py   dashboard.py
 - **LER_CCG_PV.csv / HER_CCG_PV.csv**：監視対象 CCG（1列目が PV名）。
 
 本体は `.sh`・モデル・結果ファイルをすべて作業ディレクトリ相対で読み書きするため、`detector_headless.py` は
-判定前に `legacy/` へ移動して動かします。CSV と `dashboard_state.json` はトップに置いたまま参照できるよう、
+判定前に `runtime_ccg/` へ移動して動かします。CSV と `dashboard_state.json` はトップに置いたまま参照できるよう、
 各スクリプトが自分の場所を基準に絶対パスで解決します。
 
 ---
@@ -481,33 +482,32 @@ RECORD_RAW_DEMO=1 python3 dashboard.py --port 18077        # 本番(18050)とは
 
 ---
 
-## 6.5 教師ラベルの保存（Normal / Abnormal ボタン）
+## 6.5 教師ラベルと運用履歴
 
-CCG 異常カードの詳細にある **「Normal として保存」「Abnormal として保存」** は、人手で正解
-ラベルを付ける機能。CCG 検知（FNN）の再学習に使う教師データを**溜める**ためのもので、
-**押した瞬間に精度が上がるわけではない**（再学習は別途人手で回す）。二段構え：
+初回は旧プロセスを停止し、旧状態JSON、キュー、legacy/ の運用結果をバックアップする。
+ヘッドレス版は runtime_ccg/ を自動作成し固定資材をリンクする。同梱履歴は自動取込しない。
+既存の実測履歴を継続する場合、出所を確認した FNN と Manual の txt/npy 対をここへ移行する。
+同梱データと混在したファイルや旧キューは事前に照合し、無条件に再投入しない。
+古い dashboard_state.json と detector_status.json は別名で保管し、--once で再生成する。
 
-1. **ボタン**：押すと `/api/label` 経由で `label_queue.jsonl` に1行追記するだけ（ring・record・
-   period・abort_time・Normal/Abnormal・時刻）。**legacy の学習ファイルには触らない**ので安全。
-   重い特徴量計算もしない。確認ダイアログ → 成功でトースト表示。
-2. **反映（実機で人が実行）**：`apply_labels.py` がキューを読み、各ラベルについて legacy の
-   解析パイプライン（`Define_Date_Range → Get_Fit_STD/CHK → Get_DIF`）でその abort timing の
-   キャッシュを作り直し、legacy の `Save_Manual_*` を呼んで
-   `{Ring}_Manual_{Normal|Abnormal}_Class2_Result_{Strg|Tail}_{WB|NB}.npy/.txt` に
-   **byte 互換の教師行**を追記する。`Find_Abnormal_*` は呼ばないので蓄積（トレンド）は汚さない。
+カードは WB/NB 別。Storage と Tail の直近成功時刻を基準に3日以内の正常・異常両ファイルから
+直近8フィルを数える。同じPV・同じフィル終端の重複は1件とし、競合時は異常を優先する。
+Tail の前回値には成功日時を併記する。NB は Storage のみ。日時はサーバーの日本時間を想定する。
+
+Normal または Abnormal の登録時、表示中のPV・時刻・モードと特徴量の識別子を照合する。
+異常は画面の選択肢から原因番号を入力する。不明ならキャンセルする。デモでは登録できない。
+label_queue.jsonl は排他制御下で更新する。旧形式の未確認行は自動反映できない。
 
 ```bash
-python apply_labels.py --dry-run   # 何を処理するか一覧（legacy は呼ばない）
-python apply_labels.py             # queued を順に反映（実機・kblogrd 必須）
+python apply_labels.py --dry-run
+python apply_labels.py
 ```
 
-- `apply_labels.py` は legacy（`Anomaly_Detection_112p.py`）を**一行も書き換えず** import して
-  関数だけ呼ぶ（`detector_headless.py` の足場を再利用）。kblogrd で当時のデータを引き直すため
-  **実機（kekb-co-user01 等）で実行**すること。手元では取得段で失敗する。
-- 処理後はキューの各行に `status`（applied / error:…）を書き戻す。再実行で applied はスキップ。
-- 再学習そのもの（新しい `model_*.h5` を作る）は本ツールの対象外で、別途人手で行う。
-- ⚠ 注意：ボタンは「今表示している異常カード」を、その `abort_time` に紐付けて保存する。
-  古い fill のカードをラベルする場合でも `abort_time` で当時のデータを引き直すので整合する。
+保存済み FNN 異常行の特徴量をそのまま使用し、Cause_no を設定して runtime_ccg/ の
+Manual ファイルに保存する。再取得・再学習は行わない。両形式の再読込一致で applied、
+同一の既存行は duplicate、競合や片方の破損は error となる。エラー時は終了値1。
+2ファイル間で中断した場合はバックアップと照合し、両形式の整合を復旧してから再試行する。
+温度・機器・流量の定期出力では異常を既定で全件保存し、単独実行では --top で制限できる。
 
 ---
 
@@ -637,7 +637,7 @@ tail -f detector_resource_log.csv
 `detector_headless.py` がこれを読み、本体の CCG リストを CSV ベースに差し替えます。
 CCG が増減したら **CSV を更新するだけ**でよく、本体のソースを編集する必要はありません。
 
-- ダッシュボードの「監視中の真空計」台数は、この CSV の行数から数えています（現在 LER 308 / HER 297）。
+- ダッシュボードの「監視中の真空計」台数は、この CSV の行数から数えています（現在 LER 308 / HER 298）。
 - 判定対象そのものは各側室の `.sh`（kblogrd）が取ってくる実在 CCG です。CSV と `.sh` の範囲は揃えておくこと。
 - CSV には S座標も含まれるので、将来セクション配置を実配置に寄せた図を作りたくなれば利用できます
   （現行ダッシュボードのリング配置図は CCG カードと重複するため削除済み）。
@@ -730,22 +730,21 @@ top                          # 誰が何を使っているか一覧（他ユー�
 `legacy/Anomaly_Detection_112p.py` の `Get_Fit_STD_Strg`（基準データの float 変換）。実行のたびに
 化け文字が変わるのが特徴。
 
-**原因**：`kekb-co-user01/02/03` は**ホームを NFS 共有**しているため、`legacy/` も共有。検知は
-`legacy/` に chdir して中間ファイル（`*_Data_*.txt` や `*Record_Data*.npy` 等）を読み書きする。
+**原因**：`kekb-co-user01/02/03` は**ホームを NFS 共有**しているため、`runtime_ccg/` も共有。検知は
+`runtime_ccg/` に chdir して中間ファイル（`*_Data_*.txt` や `*Record_Data*.npy` 等）を読み書きする。
 **複数のホスト（またはプロセス）で検知が同時に走る**と、片方が書いている最中のファイルをもう片方が
 読み、書き込み途中のバイト列を拾って 1 バイトずれた文字列として読む（UTF-32 バッファのずれ）。
 これが化け文字の正体（`攀`=`'e'`(0x65)、`䌀`=`'C'`(0x43) が 1 バイト上位にずれたもの）。
 
-> 注意：`singleton.py` の二重起動防止ロックは**ホストごと**（ローカルの `/proc` を見る）。
-> 別ホストで走る検知は検知できないので、NFS 共有環境では**運用で 1 ホストに限定する**必要がある。
+> PIDは画面参照用で、排他には flock を使う。NFS でのホスト間排他はマウント設定に依存するため運用ホストは1台に限定する。起動中のロックファイルは削除しない。
 
 **対処（実際に復旧した手順）**：
 1. 全ホストで検知を止める（各ホストで `ps -u <user> | grep -i python` → `pkill -f detector_headless.py`）。
 2. 検知を動かすホストを 1 つに決める（例：`kekb-co-user01`）。
 3. 破損した実行時生成ファイルを掃除して作り直す（再生成されるのでオリジナルには影響しない）:
    ```tcsh
-   cd ~/skbva_anomaly_detector/legacy
-   rm *Record_Data*.npy
+   cd ~/skbva_anomaly_detector/runtime_ccg
+   # 診断で破損を確認した中間ファイルだけを別ディレクトリに退避する
    cd ~/skbva_anomaly_detector
    python detector_headless.py --once >& once.log
    ```
@@ -753,7 +752,7 @@ top                          # 誰が何を使っているか一覧（他ユー�
 
 **診断ツール**：`check_npy.py` で、実行時生成 `.npy` に数値変換できないセル（化け）が無いか調べられる。
 ```tcsh
-cd ~/skbva_anomaly_detector/legacy ; python ../check_npy.py
+cd ~/skbva_anomaly_detector/runtime_ccg ; python ../check_npy.py
 ```
 
 **再発防止**：**検知（`detector_headless.py`）は必ず 1 ホストだけで動かす。** どのホストで動かすか決めて
@@ -872,7 +871,7 @@ ssh ckdash                               # ~/.ssh/config に設定済みなら�
 ## 11. 元の検知プログラム（tkinter GUI 版）の起動
 
 `Anomaly_Detection_112p.py`（末次さんのオリジナル）を GUI で動かす場合は X11 が必要です。
-本体と実行時データは `legacy/` にあるので、`legacy/` に入って起動します。
+GUI の保存先はヘッドレスの runtime_ccg/ と独立です。`legacy/` に入って起動します。
 
 ```tcsh
 ssh -XY your_account@kekb-login1

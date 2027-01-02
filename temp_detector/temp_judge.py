@@ -296,6 +296,8 @@ def judge_sensor(T, cfg=CONFIG, model=None, pair_T=None, pair_dT0=None, dt_sec=N
     layers["I_intermittent"] = ii
 
     sev, reason = _aggregate(h0, h1, nz, g, p, s, b, o, ii)
+    if not len(Tf):
+        sev, reason = None, "insufficient_data"
     return {"severity": sev, "reason": reason, "layers": layers, "metrics": metrics}
 
 
