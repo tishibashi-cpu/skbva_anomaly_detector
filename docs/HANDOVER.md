@@ -1,6 +1,11 @@
 # 引き継ぎ文書：claude.ai のチャットから Claude Code へ
 
 作成日：2026年12月27日。対象：`main` の `63fe977`（2026年9月7日）。
+更新：2027年1月2日。監視・教師ラベル処理の修正（PR #1、`main` の `4c9c60e`）を反映した。
+**この修正は実機にまだ入れていない。** 入れる前に5章「修正版への切り替え」を読む。
+
+`main` の履歴は `da363c8`（初版）から作り直されている。この文書に出てくるそれより前のコミット
+（`63fe977`、`3369156`、`d506d67`）は、いまの `main` の履歴には無い。
 
 2026年6月20日から7月23日まで、開発は claude.ai のチャット4本で行い、zip ファイルを受け渡していた。
 この文書は、コードと README だけでは分からない経緯、判断の理由、残っている作業をまとめたもの。
@@ -32,21 +37,28 @@
   `equipment_state`、`flow_state`、`sysload`）が応答。ブラウザでの見た目は確認していない。
 - `detector_headless.py` は構文だけを確認。実機での動作は確認していない。
 
+2027年1月2日に、修正版を Python 3.13 の環境で確認した。自己テスト9本、回帰試験19件（`test_monitor.py`）、
+ダッシュボードの JS 試験（`test_dashboard.js`）がすべて合格。実機、NFS 上の排他、実ブラウザの表示は未確認。
+
 ## 2. データの流れ
 
 ```
 kblogrd / EPICS
   ├─ detector_headless.py --watch
-  │    ├─ CCG 判定 ───→ legacy/*_Result_* ─┐
-  │    ├─ ip_judge ───→ ip_judge_state.json ┴→ state_builder.py → dashboard_state.json ─┐
-  │    ├─ 温度計 ─────→ temp_detector/temp_dashboard_state.json ────────────────────────┤
-  │    ├─ 機器劣化 ───→ temp_detector/temp_equipment_state.json ────────────────────────┤
-  │    └─ 流量計 ─────→ flow_detector/flow_dashboard_state.json ────────────────────────┤
-  └─ record_raw.py（CCG とイオンポンプの詳細表示のとき）────────────────────────────────┤
-                                                                          dashboard.py → ブラウザ
+  │    ├─ CCG 判定 ───→ runtime_ccg/*_Result_* ─┐
+  │    ├─ ip_judge ───→ ip_judge_state.json ─────┴→ state_builder.py → dashboard_state.json ─┐
+  │    ├─ 温度計 ─────→ temp_detector/temp_dashboard_state.json ─────────────────────────────┤
+  │    ├─ 機器劣化 ───→ temp_detector/temp_equipment_state.json ─────────────────────────────┤
+  │    └─ 流量計 ─────→ flow_detector/flow_dashboard_state.json ─────────────────────────────┤
+  └─ record_raw.py（CCG とイオンポンプの詳細表示のとき）─────────────────────────────────────┤
+                                                                               dashboard.py → ブラウザ
 ```
 
 - 判定と表示は JSON ファイルだけでつながる別プロセス。片方を止めても、もう片方は動く。
+- CCG の判定は `runtime_ccg/` を作業ディレクトリにする（Git 管理外、初回に自動作成）。モデルや取得シェルなどの
+  固定資材は `legacy/` へのシンボリックリンク。元の GUI は、これまでどおり `legacy/` を使う。
+- 教師ラベルは、画面 → `label_queue.jsonl` → `apply_labels.py` → `runtime_ccg/` の Manual ファイルの順に流れる。
+  保存済みの FNN 異常行を写すだけで、データの再取得や再計算はしない（README 6.5）。
 - `temp_detector/` と `flow_detector/` は独立したパッケージで、CCG やイオンポンプのコードを使わない。
 - 各判定は起動の約1分後から5分ずつずらして始まる。`--watch` を再起動すると、機器劣化も含め全判定が走り直す。
 - `learn` の結果は判定のたびにファイルから読み直される。学習し直しても `--watch` の再起動は要らない。
@@ -65,7 +77,9 @@ kblogrd / EPICS
 | 7月4日〜6日 | 流量計検知、アーカイバ停止の表示、クリックで開くプロット |
 | 7月7日〜9日 | `kblogrd` の時間切れ対策、モデル保存の安全化、CPU 過大消費の修正 |
 | 7月10日〜23日 | アーカイバ停止中の無駄な取得を回避、CPU とメモリの記録、メモリ増加の評価 |
-| 9月7日 | `.gitignore` を追加（最後のコミット） |
+| 9月7日 | `.gitignore` を追加 |
+| 12月27日 | CCG の基準期間を8〜5日前に修正。この文書を作成 |
+| 2027年1月2日 | 監視・教師ラベル処理の不具合を修正し、回帰試験を追加（PR #1） |
 
 ## 4. 設計判断とその理由
 
@@ -78,6 +92,9 @@ kblogrd / EPICS
   見直すのは、教師ラベルが十分たまったときか、未知の種類の異常を探したいとき。
 - **基準の取り方を判定ごとに変えている。** 毎回とり直す基準は、ゆっくりした劣化を「正常」として
   取り込んでしまう。年単位の変化を見る機器劣化では固定の基準を使う。
+
+- **運用データを `legacy/` から分けた。** 同梱の履歴と実機の履歴が混ざると、古い異常を現在のものとして
+  表示しかねない。同梱の履歴は自動では取り込まない。
 
 ### イオンポンプ
 
@@ -120,6 +137,9 @@ kblogrd / EPICS
 
 - **CCG の調査期間の終わりを10分前に固定している**（`CHK_LAG_MIN`）。現在時刻まで取ると、
   順に取得する間に行数がずれて落ちる。アボートで始まる判定には適用しない。
+- **判定の試行時刻と成功時刻を分けて記録する。** 失敗しても前回の成功時刻を残し、理由を画面に出す。
+  Tail は Storage の保存を確かめた後に処理するので、Tail が失敗しても Storage の結果は残る。
+- **CCG のカウントは、正常も含む直近8フィルで数える。** WB と NB は分け、同じ PV・同じフィルは1回とする。
 - **`File_Save_Para` は整数の `1`。** 文字列にすると、判定は動くのに結果が保存されない。
 - **メモリは約1.7 GB で落ち着くと判断した。** 7.2日間の記録で、終盤はほぼ横ばいだった（サーバー全体の約5.6%）。
   一時的に約2.8 GB まで上がることがある。定期再起動は不要とした。
@@ -144,6 +164,27 @@ kblogrd / EPICS
 
 `ip_models.json` と `temp_equipment_models.json` は Git に入らず、実機にしか無い。作り直しには手間がかかるので、
 控えを取っておくとよい。
+
+### 修正版への切り替え（未実施）
+
+実機では試していない手順。README 6.5 も読む。
+
+1. 全ホストで、検知、ダッシュボード、`apply_labels.py` を止める。**旧版と新版のロックは互いに効かない。**
+2. 実機のディレクトリを丸ごと残したまま、新しいコードを別に用意する（7章「実機が旧履歴のとき」）。
+3. 旧ディレクトリから `ip_models.json`、`ip_judge_counts.json`、`ip_judge_history.json`、
+   `temp_detector/temp_equipment_models.json` をコピーする。`detector_status.json`、`dashboard_state.json`、
+   `label_queue.jsonl` はコピーしない。
+4. CCG の履歴を引き継ぐなら、出所を確かめた `*_FNN_*` と `*_Manual_*` を `runtime_ccg/` にコピーする。
+   **`.txt` と `.npy` は必ず対で、中身も一致していること。** Manual は片方が欠けるとラベルの反映がエラーになる。
+   同梱の `HER_Manual_Normal_Class2_Result_Tail_WB` と `LER_Manual_Normal_Class2_Result_Strg_WB` は
+   `.npy` しか無いので、そのままでは使えない。
+   引き継がない場合、チェック回数がたまるまで異常カードは出ない。
+5. 旧形式のラベルキューは自動で反映できない。Manual ファイルの実際の行と手で照合する。
+6. `detector_headless.py --once` を実行し、両リングの成功時刻、WB/NB、Tail の状態、各タブを確かめる。
+   CCG が失敗すると終了値が0以外になる。ほかの判定の失敗は終了値に出ないので、ログと状態 JSON を見る。
+7. 問題が無ければ `--watch` で起動する。戻すときは新版を止め、残しておいた旧ディレクトリで起動し直す。
+
+あわせて、HER の監視リストに加えた `VAHCCG:D07_H00:PRES`（HER 298台、合計606台）が現在の運用と合うかを確かめる。
 
 ### 実機の現状を調べるコマンド
 
@@ -172,10 +213,12 @@ git --no-optional-locks status --short --branch -uno
 ls -l *_state.json *_detector/*_state.json detector_status.json
 grep -H archiver_stopped *_detector/*_state.json
 tail -n 3 detector_resource_log.csv
-/bin/ls -U legacy | wc -l
+/bin/ls -U runtime_ccg | wc -l
 ```
 
-`legacy/` にはファイルが多く、全体のサイズを調べると時間がかかる。最後の行は個数だけを数える。
+CCG の試行時刻、成功時刻、エラーは `detector_status.json` に入っている（`cat detector_status.json`）。
+
+`runtime_ccg/`（修正版より前は `legacy/`）にはファイルが多く、全体のサイズを調べると時間がかかる。最後の行は個数だけを数える。
 
 **検知が動いているかの見方。** `detector_resource_log.csv` に行が増える間隔は、起動のしかたで違う。
 
@@ -193,11 +236,12 @@ tail -n 3 detector_resource_log.csv
 （2026年12月27日に石橋さんが確認）。`Last_Refd=5`、`Ref_Pd=3` に直した。違っていた理由の記録は無い。
 
 - 直す前の CCG の判定結果は、短い基準で出たもの。過去の結果と比べるときは注意する。
-- 教師ラベルの反映（`apply_labels.py`）も同じ設定を使うので、直した後は新しい基準で計算される。
+- 教師ラベルの反映（`apply_labels.py`）は、判定したときの特徴量をそのまま保存する。直す前の判定にラベルを付けると、
+  短い基準の値が教師データに入る。
 - 基準データの取得量は3倍になる。取得は1日に1回で、同じ日の判定では使い回す。
   ダッシュボードの CCG 詳細表示は、開くたびに基準期間を取得するので、表示までの時間が延びる可能性がある。
-- `detector_headless.py` には、`legacy/` にたまるデータを消す処理が無い（GUI 版にはある）。12月27日の時点で
-  約14万3千個、約71 GB（置き場所の空きは7.7 TB なので、急いで消す必要は無い）。6月下旬からの平均で1日あたり約0.4 GB。基準期間を延ばしてもファイルの数の増え方は
+- `detector_headless.py` には、中間データを消す処理が無い（GUI 版にはある）。修正版では `runtime_ccg/` にたまり、
+  それまでの分は `legacy/` に残る。12月27日の時点で `legacy/` は約14万3千個、約71 GB（置き場所の空きは7.7 TB なので、急いで消す必要は無い）。6月下旬からの平均で1日あたり約0.4 GB。基準期間を延ばしてもファイルの数の増え方は
   変わらないが、容量の増え方は約1.7倍の見込み（取得する行数からの概算で、実測ではない）。
 - **実機で確認済み（ビーム無し）。** 12月27日に新しいコードで起動し、両リングの基準期間が
   `20261219000000-20261222000000` になり、CCG の判定が最後まで通った（LER 284秒、HER 295秒、エラー無し）。
@@ -205,7 +249,7 @@ tail -n 3 detector_resource_log.csv
   ビームのある条件では未確認。運転を再開したら、次のコマンドで確かめる。
 
   ```tcsh
-  grep -E 'チェック開始|チェック完了|異常|完了（|STD_Strg|CHK_Strg|例外|Traceback' ~/skbva_watch.log | grep -v 'Data_' | tail -20
+  grep -E 'チェック開始|異常|完了（|判定失敗|STD_Strg|CHK_Strg|例外|Traceback' ~/skbva_watch.log | grep -v 'Data_' | tail -20
   ```
 
 ### 開発の候補
@@ -214,19 +258,21 @@ tail -n 3 detector_resource_log.csv
 
 - 推定原因 `cause_infer.py` に、イオンポンプ電流、圧力、ビームの3つを渡して原因を切り分ける（README 13章の「未」）。
 - 流量計と機器劣化の閾値を、現場での確認結果をもとに調整する。
-- `legacy/` にたまった古い中間データの整理（5章「CCG の基準期間」）。結果の蓄積ファイル、
+- `legacy/` と `runtime_ccg/` にたまった古い中間データの整理（5章「CCG の基準期間」）。結果の蓄積ファイル、
   モデル、設定は消してはいけない。消してよい種類と日数を決めてから作る。
-- 自己テストをまとめて実行するスクリプトと CI。今は個別に実行するしかなく、CI は無い。
-- `detector_headless.py` のスケジュール部分の自動テスト。過去は、関数を取り出した使い捨てのテストで確認していた。
+- 自己テストをまとめて実行するスクリプトと CI。回帰試験は `python -m unittest` でまとめて動くが、
+  自己テスト9本は個別に実行する。CI は無い。
+- `detector_headless.py` のスケジュール部分の自動テストの拡充。いまは定期判定の重複予約と停止時の取り消しだけを確かめている。
 - 教師ラベルを使った FNN の再学習。ラベルをためて `apply_labels.py` で反映するところまでが実装済み。
 
 ## 6. つまずきやすい点
 
 - **`--watch` の実行中は、同じホストで `detector_headless.py --ip-judge` などを使えない。** すべての起動方法が
-  同じロックを使うため、「起動中」と出て終わる。別のホストで実行するとロックは効かないが、二重実行になるので
-  してはいけない。すぐ結果が要るときは `--watch` を止めてから実行する。
+  同じロックを使うため、「起動中」と出て終わる。別のホストとの間でロックが効くかは NFS の設定しだいで、
+  未確認。二重実行になるので、別のホストで実行してはいけない。すぐ結果が要るときは `--watch` を止めてから実行する。
+- **`*.lock` を運用中に消さない。** ロックは OS の `flock` で、ファイルは終了後も残るのが正常。残っていても起動できる。
 - **`legacy/` の実行時ファイル42個が Git 管理下にある。** `.gitignore` に載っているが、先に登録されたため
-  無視されない。検知を動かすと差分が出て、`git pull` が止まることがある。
+  無視されない。元の GUI や修正版より前の検知を動かすと差分が出て、`git pull` が止まることがある。
   管理から外す場合も、`git rm --cached` を入れたコミットを実機で pull すると**実機の蓄積ファイルが消える**。
   必ず先に退避する。
 - **漢字に化けた値で CCG 判定が落ちる**（`could not convert string to float: '攀'` など）ときは、二重実行による
@@ -244,15 +290,17 @@ tail -n 3 detector_resource_log.csv
 
 1. Mac で開発する場合は、リポジトリを clone したディレクトリで `claude` を起動する。
    ブラウザ版の Claude Code でも、このリポジトリを選べば同じように使える。
-2. ブランチを作って変更し、自己テストとデモ表示で確かめ、プルリクエストにする。
+2. ブランチを作って変更し、自己テスト、回帰試験（`python -m unittest`、`node test_dashboard.js`）、デモ表示で
+   確かめ、プルリクエストにする。
 3. マージ後、実機を更新する。**実機では `git fetch origin` が固まる**ので（2026年12月27日）、GitHub には接続せず、
-   更新分を1つのファイル（bundle）にして Mac から運ぶ。`3369156` は、実機のいまのコミット
-   （実機で `git log -1 --format=%h` と打つと出る）に置き換える。
+   更新分を1つのファイル（bundle）にして Mac から運ぶ。`4c9c60e` は、実機のいまのコミット
+   （実機で `git log -1 --format=%h` と打つと出る）に置き換える。**それが `da363c8` より前の履歴のものなら、
+   この方法は使えない。** 下の「実機が旧履歴のとき」に従う。
 
    ```bash
    # Mac（リポジトリの中で）
    git fetch origin
-   git bundle create ~/Downloads/skbva_main.bundle 3369156..origin/main
+   git bundle create ~/Downloads/skbva_main.bundle 4c9c60e..origin/main
    rsync -av ~/Downloads/skbva_main.bundle kekb-co-user:~/
    ```
 
@@ -268,6 +316,29 @@ tail -n 3 detector_resource_log.csv
 
    その後、検知を起動し直して（README 7章。実機に `tmux` は無いので `nohup` を使う）、変更した判定を確かめる。
 4. 実機の出力（ログ、JSON、エラー）を Claude Code に渡して、必要なら直す。
+
+### 実機が旧履歴のとき
+
+`main` の履歴を作り直したため、旧履歴の作業コピー（12月27日の時点で `3369156`）は早送りできない。
+最初の1回だけ、全体の bundle から新しく clone し、検知を止めた後にディレクトリを入れ替える。
+
+```bash
+# Mac
+git clone https://github.com/tishibashi-cpu/skbva_anomaly_detector.git ~/skbva_fresh
+git -C ~/skbva_fresh bundle create ~/Downloads/skbva_full.bundle main
+rsync -av ~/Downloads/skbva_full.bundle kekb-co-user:~/
+```
+
+```tcsh
+# 実機（全ホストで検知とダッシュボードを止めてから）
+cd ~
+git clone -b main ~/skbva_full.bundle ~/skbva_new
+mv ~/skbva_anomaly_detector ~/skbva_anomaly_detector_old
+mv ~/skbva_new ~/skbva_anomaly_detector
+```
+
+旧ディレクトリは消さない（実機にしか無いモデルと履歴が入っている）。`runtime_ccg/` のリンクは絶対パスなので、
+検知の起動は入れ替えの後に行う。続きは5章「修正版への切り替え」の3から。
 
 Claude Code の実行環境から `kblogrd` は使えないので、3は人が行う。
 
