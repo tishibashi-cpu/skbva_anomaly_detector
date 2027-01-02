@@ -44,7 +44,7 @@ DEFAULT_REF_DAYS = 3.0         # ローリング基準: 期間の長さ（既定
 
 
 def run_once(hours=DEFAULT_HOURS, interval_sec=temp_fetch.DEFAULT_INTERVAL,
-             ref_last_days=DEFAULT_REF_LAST_DAYS, ref_days=DEFAULT_REF_DAYS, top=60,
+             ref_last_days=DEFAULT_REF_LAST_DAYS, ref_days=DEFAULT_REF_DAYS, top=None,
              stagger_sec=0):
     """両リングを判定し temp_dashboard_state.json を書く。片リング失敗でも他方は続行。
     stagger_sec>0: LER の判定が終わってから HER に取り掛かるまで待つ（kblogrd/EPICS への
@@ -93,6 +93,8 @@ def run_once(hours=DEFAULT_HOURS, interval_sec=temp_fetch.DEFAULT_INTERVAL,
             # いてデータが1本も取れなかった」と判断できる（個々のセンサ故障とは別の状態として
             # ダッシュボードに知らせる。dashboard.py 側の判定ロジックと対）。
             n_total = len(data)
+            if not n_total:
+                raise ValueError("温度計PVリストが空です")
             archiver_stopped = bool(n_total > 0 and stats["n_judged"] == 0)
             rings_out[ring] = {
                 "window": {"start": start, "end": end, "hours": hours, "interval_sec": interval_sec},
@@ -141,7 +143,7 @@ def main():
     ap.add_argument("--ref-last-days", type=float, default=DEFAULT_REF_LAST_DAYS, dest="ref_last_days")
     ap.add_argument("--ref-days", type=float, default=DEFAULT_REF_DAYS, dest="ref_days")
     ap.add_argument("--interval", type=int, default=temp_fetch.DEFAULT_INTERVAL, help="取得サンプリング間隔[s]")
-    ap.add_argument("--top", type=int, default=60, help="保存する上位異常件数（リングごと）")
+    ap.add_argument("--top", type=int, default=None, help="保存する上位異常件数（リングごと）")
     ap.add_argument("--stagger-sec", type=int, default=0, dest="stagger_sec",
                     help="LER→HER の間に待機する秒数（既定0=待たない。負荷分散用）")
     args = ap.parse_args()

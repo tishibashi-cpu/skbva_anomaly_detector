@@ -136,7 +136,7 @@ def judge_all(data, beam_series, models, cfg=temp_judge.CONFIG):
     n_quick3 = 0
     for pv, v in data.items():
         ts, T = temp_fetch.series_to_arrays(v.get("series", []))
-        if len(T) == 0:
+        if not np.isfinite(T).any():
             continue
         B = np.array([bmap.get(t, np.nan) for t in ts], dtype=float) if have_beam else None
         model = models.get(pv)

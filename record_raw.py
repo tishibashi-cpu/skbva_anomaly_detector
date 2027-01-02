@@ -9,7 +9,7 @@ state_builder のフィル単位トレンドはサイドバーのスパークラ
 この生データ版（圧力 vs ビーム電流の散布図＋回帰線、圧力＆ビーム電流 vs 時刻、
 アボート直後の圧力 vs 経過秒）に差し替える。
 
-legacy 準拠の時刻範囲（検知実行時に legacy/ に書き出される窓ファイルをそのまま読む）:
+legacy 準拠の時刻範囲（検知実行時に runtime_ccg/ に書き出される窓ファイルをそのまま読む）:
   調査 Storage : {Ring}_Date_Range_CHK_Strg_File.txt （前アボート〜今アボート＝1フィル）
   調査 Tail    : {Ring}_Date_Range_CHK_Tail_File.txt  （アボート直後）
   基準 Reference: {Ring}_Date_Range_STD_File.txt       （基準期間）
@@ -37,7 +37,7 @@ import ip_pv
 import ip_judge
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-LEGACY_DIR = os.path.join(_HERE, "legacy")   # 窓ファイルが書かれる場所（detector が chdir）
+LEGACY_DIR = os.path.join(_HERE, "runtime_ccg")   # 窓ファイルが書かれる場所（detector が chdir）
 
 NODATA = ip_fetch.NODATA
 CCG_LOG_GROUP = ccg_fetch.LOG_GROUP           # "VA/CCG"

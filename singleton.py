@@ -3,10 +3,8 @@
 """
 singleton.py — 二重起動を防ぐ PID ロック（標準ライブラリのみ）
 
-共用サーバーで同じプログラムが複数同時に立ち上がらないようにする。
-起動時に acquire() を呼び、既に生きている同名プロセスがロックを持っていれば
-AlreadyRunning を送出する。前回が異常終了してロックが残っていても（PIDが死んで
-いる or 別プログラムに再利用されている場合）、古いロックとみなして掃除して起動する。
+OS の flock をプロセスの生存中保持する。PID は監視画面の参照用。
+ロックファイルは終了後も空のまま残す。運用中に削除しないこと。
 
 使い方:
     import singleton
@@ -79,38 +77,32 @@ def read_alive_pid(lockpath, tag=""):
     return pid if _holds_lock(pid, tag) else None
 
 
-def acquire(lockpath, tag=""):
-    """ロックを取得する。既に同名プロセスが保持していれば AlreadyRunning。"""
-    if os.path.exists(lockpath):
-        old = None
-        try:
-            with open(lockpath, encoding="ascii") as f:
-                old = int(f.read().strip().split()[0])
-        except (OSError, ValueError, IndexError):
-            old = None
-        if old is not None and _holds_lock(old, tag):
-            raise AlreadyRunning(old)
-        # 残骸ロック → 掃除
-        try:
-            os.remove(lockpath)
-        except OSError:
-            pass
+_held = {}
 
-    with open(lockpath, "w", encoding="ascii") as f:
-        f.write("%d %s\n" % (os.getpid(), tag))
+
+def acquire(lockpath, tag=""):
+    import fcntl
+    f = open(lockpath, "a+", encoding="ascii")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        f.seek(0)
+        old = f.read().split()
+        f.close()
+        raise AlreadyRunning(int(old[0]) if old and old[0].isdigit() else -1)
+    f.truncate(0)
+    f.write("%d %s\n" % (os.getpid(), tag))
+    f.flush()
+    _held[lockpath] = f
     atexit.register(release, lockpath)
     return True
 
 
 def release(lockpath):
-    """自分が持っているロックだけを消す。"""
-    try:
-        with open(lockpath, encoding="ascii") as f:
-            pid = int(f.read().strip().split()[0])
-        if pid == os.getpid():
-            os.remove(lockpath)
-    except (OSError, ValueError, IndexError):
-        pass
+    f = _held.pop(lockpath, None)
+    if f:
+        f.truncate(0)
+        f.close()
 
 
 def guard(lockpath, tag, label):
@@ -121,5 +113,5 @@ def guard(lockpath, tag, label):
     except AlreadyRunning as e:
         print("%s は既に起動中です（PID %d）。二重起動はできません。" % (label, e.pid))
         print("  本当に起動したい場合は、先に動いている方を止めるか、")
-        print("  残骸なら %s を削除してください。" % lockpath)
+        print("  実行中は %s を削除しないでください。" % lockpath)
         return False

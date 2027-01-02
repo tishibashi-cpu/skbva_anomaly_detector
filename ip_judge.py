@@ -245,7 +245,7 @@ def robust_powerlaw_fit(pres, cur, p_floor, cfg=CONFIG):
 # ───────────────────────── データ整列（P, I, beam）─────────────────────────
 
 def _valid(v):
-    return v is not None and v > NODATA
+    return v is not None and np.isfinite(v) and v > NODATA
 
 
 def _valid_beam(v):
@@ -501,7 +501,7 @@ def judge(ring, start, end, interval_sec=60, models_path=MODELS_FILE, cfg=CONFIG
                "sev2": sum(1 for p in pumps if p["severity"] == 2),
                "sev1": sum(1 for p in pumps if p["severity"] == 1)}
     return {"device_type": "IonPumpJudge", "ring": ring,
-            "window": {"start": start, "end": end},
+            "window": {"start": start, "end": end}, "expected": len(pairs),
             "summary": summary, "pumps": pumps}
 
 

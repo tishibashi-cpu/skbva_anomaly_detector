@@ -6,8 +6,8 @@ check_npy.py — レガシーが実行時に生成する Record_Data 等の .npy
 `could not convert string to float: '攀'` / `chr() arg not in range` の原因
 （実行時生成 .npy の文字化け・破損）を特定するためのもの。検知本体には影響しない。
 
-使い方（実機の legacy/ で実行するのが簡単）:
-    cd ~/skbva_anomaly_detector/legacy
+使い方（実機の runtime_ccg/ で実行するのが簡単）:
+    cd ~/skbva_anomaly_detector/runtime_ccg
     python ../check_npy.py                 # カレントの *Record_Data*.npy を全部調べる
     python ../check_npy.py <ファイル名>     # 特定の .npy を調べる
     python ../check_npy.py --all           # カレントの全 .npy を調べる
@@ -83,7 +83,7 @@ def main():
     files = sorted(glob.glob(pattern))
     if not files:
         print("カレントディレクトリに %s が見つかりません。" % pattern)
-        print("実機の legacy/ で実行してください:  cd ~/skbva_anomaly_detector/legacy ; python ../check_npy.py")
+        print("実機の runtime_ccg/ で実行してください:  cd ~/skbva_anomaly_detector/runtime_ccg ; python ../check_npy.py")
         return
     print("対象 %d ファイル（パターン %s）" % (len(files), pattern))
     nbad = 0

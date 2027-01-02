@@ -80,3 +80,4 @@ Thumbs.db
 
 # ── Claude Code 用の手元の指示ファイル（版管理しない）──
 CLAUDE.md
+/runtime_ccg/

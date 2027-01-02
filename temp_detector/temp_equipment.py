@@ -1076,7 +1076,7 @@ def _recent_temp_archiver_stopped(ring, max_age_sec=2 * 3600):
 
 
 def run_periodic_judge(rings=("LER", "HER", "IR"), hours=24, interval_sec=temp_fetch.DEFAULT_INTERVAL,
-                       models_path=MODELS_FILE, out_path=EQUIPMENT_STATE_FILE, top=60):
+                       models_path=MODELS_FILE, out_path=EQUIPMENT_STATE_FILE, top=None):
     """detector_headless.py の検知サイクルから定期的に呼ばれる版（CCG/IP/温度計センサと同じ
     相乗り方式）。learn は行わず、リングごとに保存済みモデル（temp_equipment_models.json、
     運用者が `python temp_equipment.py learn ...` で明示的に作成）との judge だけを回す。
@@ -1678,9 +1678,11 @@ def _selftest():
     with open(model_path11, "w") as f:
         json.dump({"LER": {"PV1": {"model": "linear", "a": 20, "b": 0.003, "r2": 0.9, "n": 100,
                                    "i_range": [0, 1000], "trust": True}}}, f)
-    temp_state_path11 = os.path.join(HERE, "temp_dashboard_state.json")
-    _had_temp_state = os.path.isfile(temp_state_path11)
-    _temp_state_backup = open(temp_state_path11, encoding="utf-8").read() if _had_temp_state else None
+    global TEMP_DASH_STATE_FILE
+    scratch = tempfile.TemporaryDirectory()
+    saved_path = TEMP_DASH_STATE_FILE
+    temp_state_path11 = TEMP_DASH_STATE_FILE = os.path.join(scratch.name, "temp.json")
+    out_path11 = os.path.join(scratch.name, "equipment.json")
     temp_fetch.fetch_history = fake_fetch11
     try:
         now11 = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1688,7 +1690,7 @@ def _selftest():
 
         with open(temp_state_path11, "w", encoding="utf-8") as f:
             json.dump({"generated_at": now11, "rings": {"LER": {"archiver_stopped": True}}}, f)
-        out11 = run_periodic_judge(rings=("LER",), models_path=model_path11, out_path="/tmp/_eq_selftest11.json")
+        out11 = run_periodic_judge(rings=("LER",), models_path=model_path11, out_path=out_path11)
         print("  [borrow] 温度計が直近で停止確認済み: fetch呼び出し=%d回(期待0) borrowed=%s"
               % (fetch_calls11["n"], out11["rings"]["LER"].get("archiver_stopped_borrowed")))
         ok &= (fetch_calls11["n"] == 0 and out11["rings"]["LER"].get("archiver_stopped") is True
@@ -1697,32 +1699,27 @@ def _selftest():
         fetch_calls11["n"] = 0
         with open(temp_state_path11, "w", encoding="utf-8") as f:
             json.dump({"generated_at": old11, "rings": {"LER": {"archiver_stopped": True}}}, f)
-        run_periodic_judge(rings=("LER",), models_path=model_path11, out_path="/tmp/_eq_selftest11.json")
+        run_periodic_judge(rings=("LER",), models_path=model_path11, out_path=out_path11)
         print("  [borrow] 記録が古い(3h前): fetch呼び出し=%d回(期待>=1、自前judge)" % fetch_calls11["n"])
         ok &= (fetch_calls11["n"] >= 1)
 
         fetch_calls11["n"] = 0
         with open(temp_state_path11, "w", encoding="utf-8") as f:
             json.dump({"generated_at": now11, "rings": {"LER": {"archiver_stopped": False}}}, f)
-        run_periodic_judge(rings=("LER",), models_path=model_path11, out_path="/tmp/_eq_selftest11.json")
+        run_periodic_judge(rings=("LER",), models_path=model_path11, out_path=out_path11)
         print("  [borrow] 温度計は正常稼働中: fetch呼び出し=%d回(期待>=1、自前judge)" % fetch_calls11["n"])
         ok &= (fetch_calls11["n"] >= 1)
 
         fetch_calls11["n"] = 0
         os.remove(temp_state_path11)
-        run_periodic_judge(rings=("LER",), models_path=model_path11, out_path="/tmp/_eq_selftest11.json")
+        run_periodic_judge(rings=("LER",), models_path=model_path11, out_path=out_path11)
         print("  [borrow] 記録ファイル無し: fetch呼び出し=%d回(期待>=1、自前judge)" % fetch_calls11["n"])
         ok &= (fetch_calls11["n"] >= 1)
     finally:
         temp_fetch.fetch_history = orig_hist
+        TEMP_DASH_STATE_FILE = saved_path
+        scratch.cleanup()
         os.remove(model_path11)
-        if os.path.isfile("/tmp/_eq_selftest11.json"):
-            os.remove("/tmp/_eq_selftest11.json")
-        if _had_temp_state:
-            with open(temp_state_path11, "w", encoding="utf-8") as f:
-                f.write(_temp_state_backup)
-        elif os.path.isfile(temp_state_path11):
-            os.remove(temp_state_path11)
 
     print("=== selftest:", "PASS" if ok else "FAIL", "===")
     return ok
@@ -1783,7 +1780,7 @@ def main():
     p.add_argument("--interval", type=int, default=temp_fetch.DEFAULT_INTERVAL)
     p.add_argument("--models", default=MODELS_FILE)
     p.add_argument("--out", default=EQUIPMENT_STATE_FILE)
-    p.add_argument("--top", type=int, default=60)
+    p.add_argument("--top", type=int, default=None)
     p.set_defaults(func=cmd_judge_all)
 
     sub.add_parser("selftest", help="合成データで検証（kblogrd不要）")
