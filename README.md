@@ -274,7 +274,7 @@ detector_headless.py      *_Result_*    state_builder.py   dashboard.py
 ├── dashboard.py                     JSON をブラウザ配信（:18050）。5タブ（圧力/イオンポンプ/温度計/機器劣化/流量計）。
 │                                     Save Normal/Abnormal ボタンは label_queue.jsonl に追記。
 │                                     --port / DASHBOARD_PORT で別ポート起動可（本番と共存できる）
-├── apply_labels.py                  label_queue.jsonl を読み legacy の Save_Manual_* で教師行を追記（実機・人手実行）
+├── apply_labels.py                  label_queue.jsonl を読み、保存済み FNN 異常行を照合して runtime_ccg/ の Manual ファイルに追記（人手実行）
 ├── label_queue.jsonl                教師ラベルのキュー（ボタン押下で追記。実行時生成）
 ├── record_raw.py                    詳細ビュー用の生データ取得。CCG=2入力モデル 圧力=w0·I+w1·(I²/Nb)²+w2 の散布図/時系列、IP=電流vs時刻・I-P散布図（学習バンド/I=a·P^b 重ね描き）
 ├── ccg_pv.py                        監視CCGリストを CSV から読む

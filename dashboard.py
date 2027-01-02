@@ -1551,7 +1551,7 @@ function renderEquipmentAnomalies(s) {
     if (r.archiver_stopped) {
       anyArchiverStopped = true;
       html += '<div class="archiver-banner">⚠ ' + ring + ': 温度計のデータ取得状況を'
-            + '停止中です。' + (r.archiver_stopped_borrowed
+            + '確認してください。' + (r.archiver_stopped_borrowed
               ? '（温度計異常検知タブの直近の判定結果より。機器劣化検知側では無駄な再取得をせず'
                 + 'スキップしました）'
               : '学習済みPVすべてで有効なデータが取得できませんでした')
